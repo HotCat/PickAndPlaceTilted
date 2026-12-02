@@ -119,15 +119,24 @@ class IntrinsicWindow(QDialog):
         self.locked = QCheckBox('Focus/aperture fixed; board flat / 镜头已固定，棋盘平整')
         self.locked.toggled.connect(self.update_controls)
         side.addWidget(self.locked)
+        self.resolution_guidance = QLabel()
+        self.resolution_guidance.setWordWrap(True)
+        self.resolution_guidance.setStyleSheet('color: #b9cde0; background: #1b2530; padding: 7px;')
+        side.addWidget(self.resolution_guidance)
         self.capture = QPushButton('Capture view / 采集当前视图', objectName='capture')
         self.capture.clicked.connect(self.request_capture)
         side.addWidget(self.capture)
         self.samples = QListWidget()
         self.samples.setMinimumHeight(150)
+        self.samples.setSelectionMode(QListWidget.ExtendedSelection)
         self.samples.itemChanged.connect(self.toggle_sample)
         self.samples.currentRowChanged.connect(self.show_selected)
+        self.samples.itemSelectionChanged.connect(self.update_controls)
         side.addWidget(QLabel('Views (uncheck to exclude) / 样本（取消勾选可排除）'))
         side.addWidget(self.samples, 1)
+        self.delete_samples_button = QPushButton('Delete selected sample(s)… / 删除选中样本…')
+        self.delete_samples_button.clicked.connect(self.delete_selected_samples)
+        side.addWidget(self.delete_samples_button)
         self.summary = QLabel('')
         self.summary.setWordWrap(True)
         side.addWidget(self.summary)
@@ -191,6 +200,7 @@ class IntrinsicWindow(QDialog):
             widget.setEnabled(not busy)
         self.capture.setEnabled(not busy and self._capture_available and self.locked.isChecked() and not self._close_pending)
         self.fit.setEnabled(not busy and len(self.session.active) >= MIN_VIEWS)
+        self.delete_samples_button.setEnabled(not busy and bool(self.samples.selectedItems()))
         self.reprocess_button.setEnabled(not busy and bool(self.session.samples))
         self.export_button.setEnabled(not busy and 'result' in self.session.data)
         self.undistort.setEnabled(not busy and 'result' in self.session.data)
@@ -290,6 +300,19 @@ class IntrinsicWindow(QDialog):
                              f'X/Y span / 跨度 {report["corner_span"][0]*100:.1f}% / {report["corner_span"][1]*100:.1f}%'
                              f'{legacy_text}')
         self.path_label.setText('Session / 采集目录: '+str(self.session.directory))
+        if self.session.data['identity']:
+            size_text = ' × '.join(map(str, size))
+        else:
+            geometry = self.camera_window._capabilities.get('acquisition_geometry') or {}
+            width = geometry.get('iWidth', geometry.get('Width'))
+            height = geometry.get('iHeight', geometry.get('Height'))
+            size_text = f'{width} × {height} (selected camera mode)' if width and height else 'selected camera mode / 当前相机模式'
+        self.resolution_guidance.setText(
+            f'Capture mode / 采集分辨率: {size_text}. Calibrate at the exact production resolution, ROI and binning. '
+            'For precision-first pick/place, start with 2592 × 1944 full 5 MP; use ROI or BIN2X2 only if its field of view and feature resolution suffice, and calibrate that mode separately. '
+            'Rolling shutter: keep camera and target still during capture/exposure; stop robot motion for production images.\n'
+            f'请使用生产时完全相同的分辨率、ROI及合并像素模式。优先精度可从2592 × 1944全分辨率开始；ROI或BIN2X2须确认视野和特征分辨率足够，并单独标定。'
+            '滚动快门拍摄时相机与目标应保持静止，生产取像前先停止机器人。')
         self.render_result()
         self.update_controls()
 
@@ -302,6 +325,32 @@ class IntrinsicWindow(QDialog):
             self.status.setText('Dataset changed; refit before exporting / 数据集已修改，请重新计算')
         except Exception as exc:
             self.status.setText(str(exc))
+
+    def delete_selected_samples(self):
+        if self.job is not None:
+            return
+        indices = sorted({self.samples.row(item) for item in self.samples.selectedItems()})
+        if not indices:
+            self.status.setText('Select one or more views first / 请先选择一个或多个视图')
+            return
+        names = [self.session.samples[index]['image'] for index in indices]
+        if QMessageBox.question(
+                self, 'Delete calibration samples / 删除标定样本',
+                f'Delete {len(indices)} selected sample(s) and their saved PNG files? This cannot be undone.\n'
+                f'删除选中的 {len(indices)} 个样本及其 PNG 图像文件？此操作无法撤销。',
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
+            return
+        try:
+            was_fitted = 'result' in self.session.data
+            self.session.delete_samples(indices)
+            self.settings.setValue('last_session', str(self.session.directory))
+            self.render_samples()
+            if was_fitted:
+                self.status.setText('Selected samples and PNGs deleted. Previous fit invalidated; refit before export. / 已删除所选样本和PNG；旧拟合已失效，请重新计算后导出。')
+            else:
+                self.status.setText('Selected samples and PNGs deleted. / 已删除所选样本和PNG。')
+        except Exception as exc:
+            self.status.setText(f'Delete failed; sample files kept: {exc} / 删除失败，图像文件已保留')
 
     def fit_intrinsics(self):
         self.start_job(self.session.solve, self.fit_done,

@@ -13,13 +13,22 @@ rectification tool's independent 5 mm default is not used here.
 
 ## Collecting a dataset
 
-1. Choose the camera's resolution preset **before** collecting. Use the intended
-   deployment mode; 2592 × 1944 full resolution is the initial setup. Fix focus,
-   aperture and lens mounting. Enter an identifying lens/focus description and
+1. Choose the camera's resolution preset **before** collecting. Calibrate at the
+   exact mode used in production: image dimensions, ROI/crop, binning and mirror
+   settings must match. For this precision-first pick/place camera, start with
+   **2592 × 1944 full 5 MP** if its field of view and cycle time suit the station.
+   ROI can retain pixel scale while cropping field of view; BIN2X2 halves each
+   output dimension and may improve frame rate/sensitivity, but reduces spatial
+   resolution. Use either only after checking that pick features remain visible
+   with enough pixels, then calibrate that mode separately. Fix focus, aperture
+   and lens mounting. Enter an identifying lens/focus description and
    check **Focus/aperture fixed; board flat**. If focus changes, start a new session.
-2. Keep the full chessboard sharp and visible with some border around it. Avoid
-   glare, motion blur and bending the target. Exposure/gain can be adjusted to
-   keep images usable; the target must be stationary during each capture.
+2. This is a rolling-shutter camera. Keep the camera and target stationary during
+   calibration exposure. In production, stop robot/camera motion before capturing
+   whenever possible: short exposure reduces blur but does not remove rolling-
+   shutter skew caused by motion during sensor readout. Keep the full chessboard
+   sharp and visible with some border around it. Avoid glare, motion blur and
+   bending the target. Exposure/gain can be adjusted to keep images usable.
 3. Click **Capture view / 采集当前视图**. A fresh full-resolution frame is acquired
    on the camera worker, then detected on another worker. The selected
    sample displays all 88 colored corners. GUI preview resizing/crosshairs never
@@ -80,7 +89,10 @@ Coverage and pixel-residual warning thresholds are advisory heuristics; neither
 identifies the cause of an error or proves that image collection was faulty.
 
 Inspect high-error samples in the list. Uncheck an unusable sample to exclude
-it and refit. Images remain on disk; there is no silent removal of outliers.
+it and refit; this keeps its image for later review. Select one or more rows and
+use **Delete selected sample(s)… / 删除选中样本…** to remove observations and
+their saved PNGs after confirmation. Deletion invalidates the old fit, and
+export stays disabled until refitting. There is no silent removal of outliers.
 Adding/excluding views invalidates the previous result until a new fit completes.
 Warnings identify limited coverage, insufficient second-axis tilt, fewer than
 20 views, large residuals, implausible parameters and large focal uncertainty.
@@ -100,9 +112,19 @@ New session images/manifests/results live beneath:
 ~/.local/share/pickplace-workbench/camera-calibration/
 ```
 
-`XDG_DATA_HOME` changes this root. `session.json` stores all refined corner
-coordinates, camera settings per image, enabled/excluded views and the current
-result. Configuration/lens controls are fixed after the first accepted view.
+`XDG_DATA_HOME` changes this root. Each `view-*.png` is stored at the native
+capture dimensions, not the scaled live-preview size. The saved GE502M images
+are **2592 × 1944** (full 5 MP); the original and corrected sessions each
+contain 21 images, with 20 enabled observations. The UI shows the dimensions and
+filename when a sample is selected. The first images are:
+
+```text
+~/.local/share/pickplace-workbench/camera-calibration/ge502m-11x8-3mm-initial/view-476a8b5a9420.png
+~/.local/share/pickplace-workbench/camera-calibration/ge502m-11x8-3mm-sb-corrected-20261127-211147/view-476a8b5a9420.png
+```
+
+`session.json` stores all refined corner coordinates, camera settings per image,
+enabled/excluded views and the current result. Configuration/lens controls are fixed after the first accepted view.
 Samples with different camera serials, full image sizes, native ROI/binning/zoom,
 resolution presets, mirror states or lens setup descriptions cannot be mixed.
 A calibration is valid only for that recorded camera mode and physical lens setup;
@@ -160,16 +182,20 @@ accuracy guarantee. Camera/hand–eye/robot settings were not changed.
 
 ## 简体中文步骤
 
-1. 启动器选择 **Camera preview / 相机预览**，点击启动。在预览窗口点击
+1. 精度优先从 **2592 × 1944 全5MP**开始，并确保生产时使用相同分辨率与采集模式。
+   ROI或BIN2X2需确认视野与特征像素足够，并对新模式单独标定。滚动快门取像时保持
+   相机和目标静止，生产取像前停止机器人运动。
+2. 启动器选择 **Camera preview / 相机预览**，点击启动。在预览窗口点击
    **Intrinsic calibration / 相机内参标定**。
-2. 棋盘填写 **11列 × 8行内角点，3 mm 方格边长**。先固定镜头对焦/光圈、分辨率及
+3. 棋盘填写 **11列 × 8行内角点，3 mm 方格边长**。先固定镜头对焦/光圈、分辨率及
    相机模式，填写镜头状态并勾选确认。
-3. 每次保持完整棋盘清晰可见，点击 **采集当前视图**。采集会保存原始图像和细化角点。
-4. 采集 **20–30张**：覆盖中心、边缘、角落，改变距离，并绕棋盘两个方向倾斜。
+4. 每次保持完整棋盘清晰可见，点击 **采集当前视图**。采集会保存原图和亚像素角点。
+5. 采集 **20–30张**：覆盖中心、边缘、角落，改变距离，并绕棋盘两个方向倾斜。
    建议固定机器人、手动移动平整的棋盘。仅平移或在平面内旋转不够。
-5. 最少10张才允许计算；检查全局和每张图的重投影误差、覆盖率和警告。
+6. 最少10张才允许计算；检查全局和每张图的重投影误差、覆盖率和警告。
    取消勾选坏样本后重新计算。点击导出保存 JSON 或 XML。
-6. 自动恢复上次采集；镜头、分辨率、ROI、合并像素或镜像设置改变时必须新建。
+7. 取消勾选仅排除样本且保留图像；选中一行或多行并确认删除会移除样本及 PNG。
+   自动恢复上次采集；镜头、分辨率、ROI、合并像素或镜像设置改变时必须新建。
    已采集的第一张实际图像保留在上面的 `ge502m-11x8-3mm-initial` 目录中，尚未完成标定。
 
 内参只描述相机投影，不会把相机光轴当成 TCP +Z，不会移动机器人或替换四点 TCP 标定。

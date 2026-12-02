@@ -9,10 +9,11 @@ import cv2
 import numpy as np
 from PySide6.QtCore import QSettings
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from pcbvision.camera_window import CameraWindow
 from pcbvision.intrinsics import IntrinsicSession
+from unittest.mock import patch
 
 
 class BoardCamera:
@@ -145,6 +146,53 @@ def test_camera_close_waits_for_background_calibration_job(tmp_path, monkeypatch
         assert window.intrinsic_window is None
     finally:
         release.set()
+        window.close()
+        wait_for(lambda: not window.worker.isRunning())
+        app.processEvents()
+
+
+def test_delete_selected_sample_confirms_removes_raw_png_and_invalidates_fit(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    window, child, _ = make_window(tmp_path, monkeypatch)
+    try:
+        child.locked.setChecked(True)
+        child.capture.click()
+        wait_for(lambda: child.job is None and len(child.session.samples) == 1)
+        child.session.data['result'] = {'rms_px': .1, 'views': []}
+        child.session.save()
+        (child.session.directory/'intrinsics.json').write_text('{"stale":true}')
+        filename = child.session.samples[0]['image']
+        png = child.session.directory/filename
+        child.samples.item(0).setSelected(True)
+        child.update_controls()
+        assert child.delete_samples_button.isEnabled()
+        with patch('pcbvision.intrinsic_window.QMessageBox.question', return_value=QMessageBox.Yes) as prompt:
+            child.delete_samples_button.click()
+        prompt.assert_called_once()
+        assert not child.session.samples and not png.exists()
+        assert 'result' not in child.session.data
+        assert not (child.session.directory/'intrinsics.json').exists()
+        assert 'deleted' in child.status.text()
+        assert not child.delete_samples_button.isEnabled()
+    finally:
+        window.close()
+        wait_for(lambda: not window.worker.isRunning())
+        app.processEvents()
+
+
+def test_delete_selected_sample_can_be_cancelled(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    window, child, _ = make_window(tmp_path, monkeypatch)
+    try:
+        child.locked.setChecked(True)
+        child.capture.click()
+        wait_for(lambda: child.job is None and len(child.session.samples) == 1)
+        child.samples.item(0).setSelected(True)
+        png = child.session.directory/child.session.samples[0]['image']
+        with patch('pcbvision.intrinsic_window.QMessageBox.question', return_value=QMessageBox.Cancel):
+            child.delete_samples_button.click()
+        assert len(child.session.samples) == 1 and png.exists()
+    finally:
         window.close()
         wait_for(lambda: not window.worker.isRunning())
         app.processEvents()

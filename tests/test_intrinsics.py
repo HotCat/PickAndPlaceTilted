@@ -223,3 +223,37 @@ def test_reprocess_detection_failure_leaves_original_and_removes_partial_copy(tm
         source.reprocess(tmp_path/'corrected')
     assert source.manifest.read_bytes() == original
     assert not (tmp_path/'corrected').exists()
+
+
+def test_delete_samples_removes_images_and_invalidates_fit(tmp_path, monkeypatch):
+    session = IntrinsicSession(tmp_path/'session')
+    image = np.full((1050, 1400), 210, np.uint8)
+    for row in range(9):
+        for col in range(12):
+            image[140+row*75:140+(row+1)*75, 150+col*75:150+(col+1)*75] = 0 if (row+col)%2 == 0 else 255
+    session.add(payload(image), 'fixed')
+    filename = session.samples[0]['image']
+    session.data['result'] = {'rms_px': .1}
+    session.save()
+    (session.directory/'intrinsics.json').write_text('{"stale":true}')
+    removed = session.delete_samples([0, 0])
+    assert len(removed) == 1 and removed[0]['image'] == filename
+    assert not session.samples
+    assert not (session.directory/filename).exists()
+    assert not (session.directory/'intrinsics.json').exists()
+    assert 'result' not in session.data
+    assert IntrinsicSession.load(session.directory).samples == []
+
+
+def test_delete_sample_manifest_failure_keeps_original_and_png(tmp_path, monkeypatch):
+    session = IntrinsicSession(tmp_path/'session')
+    session.add(payload(), 'fixed', next(observations())[2])
+    image = session.directory/session.samples[0]['image']
+    before = session.manifest.read_bytes()
+    session.data['result'] = {'rms_px': .2}
+    monkeypatch.setattr(session, 'save', lambda: (_ for _ in ()).throw(OSError('disk full')))
+    with pytest.raises(OSError, match='disk full'):
+        session.delete_samples([0])
+    assert len(session.samples) == 1 and image.exists()
+    assert 'result' in session.data
+    assert session.manifest.read_bytes() == before

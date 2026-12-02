@@ -276,6 +276,35 @@ class IntrinsicSession:
             raise
         (self.directory/'intrinsics.json').unlink(missing_ok=True)
 
+    def delete_samples(self, indices):
+        """Remove selected observations and their raw images from this session.
+
+        Persist the reduced dataset first so a failed write cannot destroy an
+        image that the manifest still references. Fitting results are always
+        invalidated because the observation set has changed.
+        """
+        indices = sorted(set(indices))
+        if not indices or any(type(i) is not int or i < 0 or i >= len(self.samples) for i in indices):
+            raise ValueError('Select one or more valid samples to delete / 请选择要删除的有效样本')
+        old_samples = self.samples[:]
+        had_result = 'result' in self.data
+        old_result = self.data.pop('result', None)
+        removed = [self.samples[i] for i in indices]
+        deleted = {sample['image'] for sample in removed}
+        self.data['samples'] = [sample for i, sample in enumerate(self.samples) if i not in indices]
+        try:
+            self.save()
+        except Exception:
+            self.data['samples'] = old_samples
+            if had_result:
+                self.data['result'] = old_result
+            raise
+        # Orphaned profile results must never be mistaken for the current fit.
+        (self.directory/'intrinsics.json').unlink(missing_ok=True)
+        for filename in deleted:
+            (self.directory/filename).unlink(missing_ok=True)
+        return removed
+
     def solve(self):
         samples = self.active
         if len(samples) < MIN_VIEWS:
