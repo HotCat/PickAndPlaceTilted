@@ -138,14 +138,13 @@ that the camera optical axis and TCP +Z coincide or are parallel. The mounting
 photo shows a camera offset from the diamond tip; an image cannot measure that
 rigid transform accurately. The existing four-point TCP calibration is preserved.
 
-Intrinsics alone still do not estimate a robot-base workpiece plane or align the
-TCP. The FR3 application now provides a separate [chessboard workplane
-calibration workflow](chessboard-workplane.md) that estimates camera-to-TCP and
-base-to-board transforms from multiple stopped robot poses while the board stays
-fixed. That workflow is what uses these intrinsics. A simple unmarked chessboard
-has a 180° coordinate-index ambiguity for workpiece +X/+Y; it does not prevent
-estimating the plane normal. Pixel residuals must not be reported as TCP
-millimetre positioning accuracy.
+Intrinsics alone do not estimate a robot-base workpiece plane or align the TCP.
+For the current FR3 workflow, teach a plane by touching three well-separated
+points with the calibrated TCP. A separate fixed-board hand-eye experiment is
+retained in the source but is not exposed in the normal UI; it adds camera-mount
+and board-pose calibration steps. A simple unmarked chessboard has a 180°
+coordinate-index ambiguity for workpiece +X/+Y. Pixel residuals must not be
+reported as TCP millimetre positioning accuracy.
 
 ## Reprocessing sessions captured by the first implementation
 
@@ -200,9 +199,10 @@ accuracy guarantee. Camera/hand–eye/robot settings were not changed.
    自动恢复上次采集；镜头、分辨率、ROI、合并像素或镜像设置改变时必须新建。
    已采集的第一张实际图像保留在上面的 `ge502m-11x8-3mm-initial` 目录中，尚未完成标定。
 
-内参只描述相机投影，不会把相机光轴当成 TCP +Z，也不会替换四点 TCP 标定。FR3 程序新增了
-[棋盘工件平面标定流程](chessboard-workplane.md)，通过棋盘固定时的多组机器人姿态求相机到 TCP
-及棋盘到基座的变换，再用已有的安全操作对齐 TCP。无标记棋盘的 +X/+Y 方向存在180°歧义。
+内参只描述相机投影，不会把相机光轴当成 TCP +Z，也不会替换四点 TCP 标定。当前 FR3
+工件平面流程推荐使用校准后的 TCP 触碰三个相距较远的点。棋盘固定手眼标定实验代码保留在
+源码中，但正常 UI 不再提供入口，因为它还需要标定相机安装变换及棋盘姿态。无标记棋盘的
++X/+Y 方向存在180°歧义。
 下一步手眼标定才会确定相机与机器人之间的刚体变换。
 
 ## Verification

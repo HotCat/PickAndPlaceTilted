@@ -4,7 +4,7 @@
 
 A PySide6 prototype for using a FAIRINO FR3 as an XYZ positioning robot: guided TCP calibration, multiple workpiece planes, joint teaching controls, and Cartesian arrows with a fixed tool orientation. First launch selects Real FR3 but stays disconnected; the last selected backend is remembered. No robot connection or movement starts automatically.
 
-For camera-assisted calibration, open **2 Workpiece planes → Chessboard auto-calibration…**. Select the fitted intrinsics JSON for the active camera mode, then open the camera preview from the wizard. Keep the board fixed, apply the calibrated TCP, stop the real robot at each varied pose, and capture at least 8 robot/image pairs (12–20 recommended, with rotations about two axes). The fixed-board hand-eye solve checks sample consistency before it creates a base-frame workplane. Capture and solve do not command motion. **Create plane + align TCP +Z…** requires an explicit confirmation and rotates in place through the existing FR3 motion safeguards. See [the full chessboard calibration guide](../docs/chessboard-workplane.md).
+Create a workpiece plane by capturing the calibrated TCP tip at three non-collinear points on the surface: origin, +X, then toward +Y. The robot orientation can vary between touches; avoid tool deflection and keep the point baselines as wide as practical. Review the resulting +Z direction. Move clear of the surface before using **Align TCP +Z perpendicular to plane**, which rotates at the current TCP position.
 
 ## Language
 

@@ -182,11 +182,11 @@ joystick experience. Do not reintroduce it as a production pendant by exposing a
 checkbox. Historical behavior is described in `joystick-pendant.md`.
 
 For vision-guided pick/place, introduce a recipe/state-machine layer between UI
-intent and the worker. The chessboard wizard estimates camera-to-TCP and board-to-
-base transforms from explicitly paired, stationary observations. Runtime camera
-detections still need verified camera-to-plane registration with defined units,
-robot/tool/fixture identity and freshness. A pixel coordinate or CAD similarity
-fit is not yet a robot target. A cycle should model
+intent and the worker. A chessboard hand-eye experiment remains in source but is
+not exposed in the normal UI; the current recommended plane setup is three direct
+TCP touches. Runtime camera detections still need verified camera-to-plane
+registration with defined units, robot/tool/fixture identity and freshness. A
+pixel coordinate or CAD similarity fit is not yet a robot target. A cycle should model
 approach, descend, grip verification, retract, transfer, release and recovery with
 bounded I/O waits. Do not wire camera callbacks directly to `MoveL` or automatically
 resume a cycle after a process restart or uncertain motion/grip result. See the

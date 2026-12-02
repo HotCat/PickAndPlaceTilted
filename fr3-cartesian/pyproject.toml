@@ -7,10 +7,11 @@ name = "fr3-cartesian"
 version = "0.1.0"
 description = "Guided FAIRINO FR3 tool and workplane calibration with Cartesian motion"
 requires-python = ">=3.10"
-dependencies = ["PySide6>=6.8,<7", "numpy>=2.1,<3", "opencv-python-headless>=4.11,<5"]
+dependencies = ["PySide6>=6.8,<7", "numpy>=2.1,<3"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8,<10"]
+dev = ["pytest>=8,<10", "opencv-python-headless>=4.11,<5"]
+chessboard-calibration = ["opencv-python-headless>=4.11,<5"]
 
 [project.scripts]
 fr3-cartesian = "fr3_cartesian.app:main"
