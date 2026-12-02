@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QMainWindow, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter, QTabWidget,
-    QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QMessageBox, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from .client import RobotClient
@@ -1542,7 +1542,15 @@ class MainWindow(QMainWindow):
     def open_vision_calibration(self):
         """Open the modeless camera/robot capture wizard without moving the arm."""
         if self.vision_window is None:
-            from .vision_calibration import VisionPlaneCalibrationDialog
+            try:
+                from .vision_calibration import VisionPlaneCalibrationDialog
+            except ModuleNotFoundError as exc:
+                if exc.name != 'cv2':
+                    raise
+                command = f'"{sys.executable}" -m pip install -e "{ROOT}"'
+                QMessageBox.warning(self, self.tr('OpenCV is required'),
+                    self.tr('Install the FR3 package dependencies in this Python environment, then restart the studio:\n{command}').format(command=command))
+                return
             self.vision_window = VisionPlaneCalibrationDialog(self)
             self.vision_window.destroyed.connect(lambda *_: setattr(self, 'vision_window', None))
         self.vision_window.show()

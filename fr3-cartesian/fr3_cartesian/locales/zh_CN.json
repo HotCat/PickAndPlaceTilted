@@ -561,5 +561,7 @@
   "Invalid saved camera workplane calibration": "已保存的相机工件平面标定无效",
   "Invalid saved hand-eye observations": "已保存的手眼观测数据无效",
   "Pose set has too little rotation diversity. Capture the fixed board at varied robot orientations, tilting about two axes": "姿态集的旋转多样性不足。请在棋盘固定时改变机器人姿态，并绕两个方向倾斜",
-  "The selected intrinsics file has invalid K/D parameters": "所选内参文件中的 K/D 参数无效"
+  "The selected intrinsics file has invalid K/D parameters": "所选内参文件中的 K/D 参数无效",
+  "OpenCV is required": "需要安装 OpenCV",
+  "Install the FR3 package dependencies in this Python environment, then restart the studio:\n{command}": "请在当前 Python 环境安装 FR3 程序依赖，然后重新启动工作站：\n{command}"
 }
