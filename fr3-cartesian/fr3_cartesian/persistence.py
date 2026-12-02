@@ -29,7 +29,7 @@ def integer(value, low, high):
 
 def decode_calibration(data):
     """Normalize legacy exports and session files before changing any UI state."""
-    if not isinstance(data, dict) or data.get('schema') not in (1, 2, 3):
+    if not isinstance(data, dict) or data.get('schema') not in (1, 2, 3, 4):
         raise OperatorValueError('Unsupported calibration file')
     source = data.get('source')
     if source not in (None, 'simulation', 'robot'):
@@ -49,6 +49,26 @@ def decode_calibration(data):
         raise OperatorValueError('Choose a unique plane name')
     if ((samples or planes) and source is None) or (planes and result is None):
         raise OperatorValueError('Invalid saved calibration setting')
+    vision = data.get('vision_calibration')
+    if vision is not None:
+        if not isinstance(vision, dict) or not isinstance(vision.get('result'), dict):
+            raise OperatorValueError('Invalid saved camera workplane calibration')
+        handeye = vision['result']
+        vector(handeye.get('tcp_camera'), 6)
+        vector(handeye.get('base_board'), 6)
+        for key in ('translation_rms_mm', 'translation_max_mm', 'rotation_rms_deg', 'rotation_max_deg'):
+            bounded(handeye.get(key), 0, 1000)
+        observations = vision.get('samples', [])
+        if not isinstance(observations, list) or len(observations) < 8 or len(observations) > 100:
+            raise OperatorValueError('Invalid saved hand-eye observations')
+        for observation in observations:
+            vector(observation.get('tcp_base'), 6)
+            vector(observation.get('board_camera_rvec'), 3)
+            vector(observation.get('board_camera_t'), 3)
+            bounded(observation.get('reprojection_rms_px'), 0, 100)
+        identity = vision.get('camera_identity')
+        if not isinstance(identity, dict) or not isinstance(identity.get('serial'), str) or not identity['serial']:
+            raise OperatorValueError('Invalid saved camera identity')
     bounds = [vector(pair, 2).tolist() for pair in data['bounds']]
     if len(bounds) != 3 or any(not -2000 <= low < high <= 2000 for low, high in bounds):
         raise OperatorValueError('Invalid travel limits')
@@ -99,6 +119,7 @@ def decode_calibration(data):
     return dict(
         source=source, samples=samples, samples_reference=samples_reference,
         tolerance=tolerance, tool=result, planes=planes,
+        vision_calibration=vision,
         slot=integer(data['slot'], 1, 14), tool_id=integer(data['tool_id'], 0, 14),
         load=integer(data['load'], 0, 99), bounds=bounds,
         workpiece_slot=integer(data.get('workpiece_slot', 1), 1, 14),

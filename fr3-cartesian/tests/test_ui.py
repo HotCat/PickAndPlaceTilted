@@ -376,7 +376,7 @@ def test_guided_simulator_workflow_and_stop(tmp_path, monkeypatch, language):
         window.save()
         saved = json.loads((tmp_path/'calibration.json').read_text())
         assert 'language' not in saved
-        assert saved['source'] == 'simulation' and saved['schema'] == 3
+        assert saved['source'] == 'simulation' and saved['schema'] == 4
         assert saved['tool']['tool'][2] == pytest.approx(120)
         window.clear_tool_samples()
         monkeypatch.setattr('fr3_cartesian.app.QFileDialog.getOpenFileName', lambda *a, **kw: (path, ''))

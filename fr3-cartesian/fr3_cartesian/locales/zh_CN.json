@@ -545,5 +545,21 @@
   "Teach every part position in the selected workpiece plane. Set one fixed destination in robot-base TCP coordinates, then add base TCP transit points to guide the controller’s blended MoveL path. Pick and place endpoints stop exactly; transit points are rounded by the controller. Keep adjacent reviewed poses within 100 mm. No vision, gripper, collision planner, or automatic approach/retract is included.": "在所选工件平面中示教每个零件位置，并在机器人基坐标 TCP 中设置固定目的地。添加基坐标 TCP 中转点以引导控制器端 MoveL 拐角平滑。取料和放料端点精确停止；控制器会圆滑中转点。相邻审核位姿保持在 100 mm 以内。本原型不含视觉、夹爪、碰撞规划或自动接近/撤回。",
   "Teach every part position in the selected workpiece plane. Set one fixed destination in robot-base TCP coordinates, then add base TCP transit points to guide controller-side MoveL corner blending. Pick and place endpoints stop exactly; transit corners are rounded by the controller. Keep adjacent reviewed poses within 100 mm. No vision, gripper, collision planner, or automatic approach/retract is included.": "在所选工件平面中示教每个零件位置，并在机器人基坐标 TCP 中设置固定目的地。添加基坐标 TCP 中转点以引导控制器端 MoveL 拐角平滑。取料和放料端点精确停止；控制器会圆滑中转拐角。相邻审核位姿保持在 100 mm 以内。本原型不含视觉、夹爪、碰撞规划或自动接近/撤回。",
   "I reviewed each pick/place stop, blended transit waypoint, travel bound and destination": "我已检查每个取放停止点、平滑中转路点、行程限位和目的地",
-  "{count} source points · {moves} reviewed path poses · blended MoveL transit between exact-stop picks/places · row-major order": "{count} 个取料点 · {moves} 个已审核路径位姿 · 精确停止的取放点之间采用 MoveL 拐角平滑 · 按行优先顺序"
+  "{count} source points · {moves} reviewed path poses · blended MoveL transit between exact-stop picks/places · row-major order": "{count} 个取料点 · {moves} 个已审核路径位姿 · 精确停止的取放点之间采用 MoveL 拐角平滑 · 按行优先顺序",
+  "Chessboard auto-calibration… / 棋盘自动标定…": "棋盘自动标定…",
+  "Added chessboard workplane: {name}; hand-eye consistency {translation:.2f} mm / {rotation:.2f}° RMS": "已添加棋盘工件平面：{name}；手眼一致性平移 RMS {translation:.2f} 毫米 / 旋转 RMS {rotation:.2f}°",
+  "Camera image dimensions do not match the selected intrinsics": "相机图像尺寸与所选内参不匹配",
+  "Capture at least 8 paired poses; 12–20 varied views are recommended": "至少采集8组配对姿态，建议采集12–20个不同视角",
+  "Chessboard pose could not be solved": "无法求解棋盘姿态",
+  "Chessboard reprojection residual is {rms:.2f} px; improve focus/exposure or verify the intrinsics": "棋盘重投影残差为 {rms:.2f} 像素；请检查对焦/曝光或验证内参",
+  "Could not see the complete configured chessboard; hold the robot still and keep all corners visible": "未能完整检测配置的棋盘；请保持机器人静止并确保所有角点可见",
+  "Hand-eye consistency failed (translation max {tmax:.2f} mm, rotation max {rmax:.2f}°). Keep the board fixed, recapture synchronized poses, and verify camera mode/intrinsics": "手眼一致性检查失败（平移最大值 {tmax:.2f} 毫米，旋转最大值 {rmax:.2f}°）。请固定棋盘，重新同步采集姿态，并检查相机模式/内参",
+  "Hand-eye solve returned non-finite residuals": "手眼计算返回了非有限残差",
+  "Invalid camera/robot transform": "相机/机器人变换无效",
+  "Invalid chessboard dimensions or square size": "棋盘尺寸或方格尺寸无效",
+  "Invalid saved camera identity": "已保存的相机身份信息无效",
+  "Invalid saved camera workplane calibration": "已保存的相机工件平面标定无效",
+  "Invalid saved hand-eye observations": "已保存的手眼观测数据无效",
+  "Pose set has too little rotation diversity. Capture the fixed board at varied robot orientations, tilting about two axes": "姿态集的旋转多样性不足。请在棋盘固定时改变机器人姿态，并绕两个方向倾斜",
+  "The selected intrinsics file has invalid K/D parameters": "所选内参文件中的 K/D 参数无效"
 }

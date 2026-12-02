@@ -2,7 +2,9 @@
 
 [English guide](README.md) · [产线开发计划 / Production development plan](docs/production-plan.md) · [架构与维护 / Architecture](docs/architecture.md)
 
-这是一个基于 PySide6 的 FAIRINO FR3 软件原型，用于工具中心点标定、多个工件平面标定，以及保持工具姿态的 XYZ 定位。首次启动默认选择真实 FR3，但保持断开；程序会记住上次选择的模式。不会自动连接或运动。目前尚未包含自动取放循环及夹爪控制。
+这是一个基于 PySide6 的 FAIRINO FR3 软件原型，用于工具中心点标定、多个工件平面标定，以及保持工具姿态的 XYZ 定位。首次启动默认选择真实 FR3，但保持断开；程序会记住上次选择的模式。不会自动连接或运动。
+
+相机平面标定：打开 **2 Workpiece planes → Chessboard auto-calibration…**，选择当前相机模式对应的内参 JSON，并在向导中打开相机预览。棋盘须固定，应用已标定 TCP；在真实机器人上通过主窗口移动到多个停稳姿态，采集至少8组（建议12–20组）图像与 TCP 姿态，并绕两个方向改变姿态。固定棋盘手眼标定通过一致性检查后创建并保存基坐标系工件平面。采集/求解不发送运动；明确确认“创建平面并对齐 TCP +Z”后，程序才会使用既有运动保护原地旋转 TCP。详见[棋盘工件平面标定指南](../docs/chessboard-workplane.md)。夹爪控制及产线视觉识别仍需后续实现。
 
 ## 启动与语言切换
 

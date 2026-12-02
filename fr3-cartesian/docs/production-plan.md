@@ -31,6 +31,6 @@ Keep the GUI as a presentation layer. Move the application workflow into a contr
 
 保持 GUI 作为显示与交互层。在增加自动循环前，将业务流程提取至控制器 / 状态机层；机器人进程继续独占 SDK。配方、设备配置与标定应分别建模并管理版本。持久化日志应使用稳定事件编号与结构化参数；当前界面日志只在内存中保留有限条目，并不是审计数据库。
 
-The static pick/place prototype emits ordered straight TCP moves but has no gripper or vision integration. The next engineering milestone is measured controller/SDK and calibration verification before adding task-specific approach, grip verification and recovery. Gripper type, available I/O and sensors, PLC protocol, positioning tolerance and target cycle time are inputs to the subsequent cycle design. The software stop and TCP travel box do not replace the cell's physical safety system or assessment.
+The static pick/place prototype emits ordered straight TCP moves. Fixed-chessboard camera/robot hand-eye and workplane calibration is now available, but runtime vision targets, gripper I/O and production recovery are not integrated. The next engineering milestone is measured controller/SDK and calibration verification before adding task-specific approach, grip verification and recovery. Gripper type, available I/O and sensors, PLC protocol, positioning tolerance and target cycle time are inputs to the subsequent cycle design. The software stop and TCP travel box do not replace the cell's physical safety system or assessment.
 
 下一项工程里程碑是控制器 / SDK 适配和标定精度实测。夹爪类型、可用 I/O 与传感器、PLC 协议、定位公差及目标节拍，是后续自动循环设计的输入。软件停止和 TCP 行程限制不能代替工作站的物理安全系统及其评估。

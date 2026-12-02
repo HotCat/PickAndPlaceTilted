@@ -4,6 +4,8 @@
 
 A PySide6 prototype for using a FAIRINO FR3 as an XYZ positioning robot: guided TCP calibration, multiple workpiece planes, joint teaching controls, and Cartesian arrows with a fixed tool orientation. First launch selects Real FR3 but stays disconnected; the last selected backend is remembered. No robot connection or movement starts automatically.
 
+For camera-assisted calibration, open **2 Workpiece planes → Chessboard auto-calibration…**. Select the fitted intrinsics JSON for the active camera mode, then open the camera preview from the wizard. Keep the board fixed, apply the calibrated TCP, stop the real robot at each varied pose, and capture at least 8 robot/image pairs (12–20 recommended, with rotations about two axes). The fixed-board hand-eye solve checks sample consistency before it creates a base-frame workplane. Capture and solve do not command motion. **Create plane + align TCP +Z…** requires an explicit confirmation and rotates in place through the existing FR3 motion safeguards. See [the full chessboard calibration guide](../docs/chessboard-workplane.md).
+
 ## Language
 
 Use **Language / 语言** at the top right to switch between **English** and **简体中文** immediately. The choice is saved per OS user using Qt settings (`~/.config/FR3Cartesian/Studio.conf` on this Linux desktop). Switching updates controls, guidance, status, calibration results, file dialogs and existing operator messages without rebuilding the forms or issuing a robot command. Calibration values, plane names entered by the user, paths, error codes and physical units are preserved. Original SDK/OS diagnostic details remain in their source language.

@@ -101,6 +101,8 @@ class MainWindow(QMainWindow):
         self.task_running = False
         self.task_routes = {}  # (array row, column) -> editable outbound base TCP poses
         self.task_route_key = None  # owner of the waypoint table currently displayed
+        self.vision_calibration = None
+        self.vision_window = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -485,6 +487,8 @@ class MainWindow(QMainWindow):
         box.addWidget(self.paragraph('2  /  WORKPIECE PLANES'))
         box.addWidget(self.paragraph('Calculate a plane here, then explicitly apply it to a controller Wobj slot below to use it for WebUI Wobj jogging. Saving a local plane alone does not update the controller.'))
         box.addWidget(self.paragraph('With the calibrated tool applied, touch three points on the workpiece: O (origin), X (along +X), and Y (on the +Y side of the plane). Space points widely. +Z follows X × Y; verify it points away from the surface. You can teach separate pick and place planes.'))
+        self.vision_plane_button = self.button('Chessboard auto-calibration… / 棋盘自动标定…', self.open_vision_calibration, box)
+        self.vision_plane_button.setToolTip('Estimate a fixed-board hand-eye transform from paired stationary camera images and live base TCP poses, then create a workpiece plane.')
         self.plane_name = QLineEdit(self.tr('Pick plane'))
         self.plane_name.textEdited.connect(self.mark_plane_name_edited)
         form = QFormLayout()
@@ -1535,6 +1539,40 @@ class MainWindow(QMainWindow):
             self.log(error_message(exc))
         self.refresh()
 
+    def open_vision_calibration(self):
+        """Open the modeless camera/robot capture wizard without moving the arm."""
+        if self.vision_window is None:
+            from .vision_calibration import VisionPlaneCalibrationDialog
+            self.vision_window = VisionPlaneCalibrationDialog(self)
+            self.vision_window.destroyed.connect(lambda *_: setattr(self, 'vision_window', None))
+        self.vision_window.show()
+        self.vision_window.raise_()
+        self.vision_window.activateWindow()
+
+    def accept_vision_plane(self, name, points, calibration, align):
+        """Persist a camera-derived plane; motion remains an explicit choice."""
+        try:
+            plane = Plane.teach(name, points, 'robot_base')
+            if any(existing.name == plane.name for existing in self.planes):
+                raise OperatorValueError('Choose a unique plane name')
+            self.planes.append(plane)
+            self.vision_calibration = calibration
+            self.sync_planes()
+            self.plane_list.setCurrentRow(len(self.planes)-1)
+            self.plane_combo.setCurrentIndex(len(self.planes)-1)
+            self.motion_plane_changed()
+            self.schedule_autosave()
+            self.log('Added chessboard workplane: {name}; hand-eye consistency {translation:.2f} mm / {rotation:.2f}° RMS',
+                     name=plane.name, translation=calibration['result']['translation_rms_mm'],
+                     rotation=calibration['result']['rotation_rms_deg'])
+            if align:
+                self.tabs.setCurrentIndex(2)
+                self.align_orientation_to_plane()
+        except ValueError as exc:
+            self.log(error_message(exc))
+            return
+        self.refresh()
+
     def sync_planes(self):
         self.plane_list.clear()
         self.plane_combo.clear()
@@ -1821,12 +1859,13 @@ class MainWindow(QMainWindow):
 
     def calibration_document(self):
         plane = self.current_plane()
-        return dict(schema=3, controller='V3.8.25-QX', source=self.source,
+        return dict(schema=4, controller='V3.8.25-QX', source=self.source,
                     samples=self.tool_samples, tolerance=self.residual.value(), tool=self.tool_result,
                     samples_reference=self.samples_reference,
                     slot=self.slot.value(), tool_id=self.physical_id.value(), load=self.load_number.value(),
                     workpiece_slot=self.workpiece_slot.value(),
                     planes=[asdict(p) for p in self.planes], bounds=self.limits(),
+                    vision_calibration=self.vision_calibration,
                     selected_plane=plane.name if plane else None,
                     plane_draft=dict(name=self.plane_name.text(), points=self.plane_points, reference=self.draft_reference),
                     xyz=dict(step=self.step.value(), speed=self.speed.value(), hold=self.hold.isChecked(),
@@ -1864,6 +1903,7 @@ class MainWindow(QMainWindow):
             self.tool_samples, self.source = data['samples'], data['source']
             self.samples_reference = data['samples_reference']
             self.tool_result, self.planes = data['tool'], data['planes']
+            self.vision_calibration = data.get('vision_calibration')
             self.residual.setValue(data['tolerance'])
             self.slot.setValue(data['slot'])
             self.physical_id.setValue(data['tool_id'])

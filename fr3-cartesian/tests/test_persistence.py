@@ -54,6 +54,25 @@ def test_xyz_coordinate_frame_setting_is_validated_and_restored(document):
         decode_calibration(document)
 
 
+def test_camera_handeye_calibration_is_validated_and_restored(document):
+    sample = dict(tcp_base=[300, 0, 350, 180, 0, 0],
+                  board_camera_rvec=[0, 0, 0], board_camera_t=[0, 0, 60],
+                  reprojection_rms_px=.3)
+    document['schema'] = 4
+    document['vision_calibration'] = dict(
+        result=dict(tcp_camera=[1, 2, 3, 0, 0, 0], base_board=[10, 20, 30, 0, 0, 0],
+                    translation_rms_mm=.2, translation_max_mm=.4,
+                    rotation_rms_deg=.1, rotation_max_deg=.2,
+                    board_size=[11, 8], square_size_mm=3., observations=8),
+        intrinsics_path='/tmp/intrinsics.json', camera_identity=dict(serial='test-camera'),
+        samples=[sample.copy() for _ in range(8)])
+    decoded = decode_calibration(document)
+    assert decoded['vision_calibration']['result']['tcp_camera'] == [1, 2, 3, 0, 0, 0]
+    document['vision_calibration']['samples'][0]['tcp_base'] = [float('nan')]*6
+    with pytest.raises(ValueError, match='finite'):
+        decode_calibration(document)
+
+
 def test_legacy_robot_calibration_is_preserved_but_never_silently_relabelled_as_base(document):
     document['schema'] = 2
     document.pop('samples_reference')
@@ -105,7 +124,7 @@ def test_legacy_plane_is_blocked_until_reteach_and_frame_provenance_survives_sav
         window.schedule_autosave()
         window.autosave()
         saved = json.loads(window.session_path.read_text())
-        assert saved['schema'] == 3
+        assert saved['schema'] == 4
         assert saved['planes'][0]['reference'] == 'legacy_workpiece_unknown'
         assert saved['samples_reference'] == 'legacy_workpiece_unknown'
         assert read_calibration(window.session_path)['planes'][0].reference == 'legacy_workpiece_unknown'

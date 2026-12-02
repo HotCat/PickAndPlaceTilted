@@ -477,6 +477,19 @@ class CameraWindow(QWidget):
         self._update_controls()
         self.worker.submit(command, value)
 
+    def capture_snapshot(self):
+        """Request a native image for another window without exposing camera SDK calls.
+
+        The hand-eye calibration dialog uses this instead of peeking into the
+        camera worker or taking a scaled preview image. The ordinary snapshot
+        signal carries an owned copy after the SDK buffer has been released.
+        """
+        if not self._is_open:
+            raise RuntimeError('Open the camera before capturing a calibration view')
+        if self._busy:
+            raise RuntimeError('Wait for the current camera operation to finish')
+        self._submit('snapshot')
+
     @Slot()
     def _command_done(self):
         self._busy = False
