@@ -302,6 +302,12 @@ class CameraWindow(QWidget):
         self.preview.setMinimumSize(500, 320)
         self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.preview.setStyleSheet("background: #171b20; color: #aeb7c2")
+        self._active_resolution_id = None
+        self._active_resolution_label = ''
+        self._native_frame_size = None
+        self.resolution_info = QLabel('Camera output size / 相机原始输出尺寸: not available')
+        self.resolution_info.setWordWrap(True)
+        self.resolution_info.setStyleSheet('color: #d9e7f5; background: #1b2530; padding: 5px;')
         self.status = QLabel("Finding cameras…")
         self.status.setWordWrap(True)
         self.device_combo = QComboBox()
@@ -367,6 +373,7 @@ class CameraWindow(QWidget):
         form.addRow(self.manual_exposure_button)
         self.resolution_combo = QComboBox()
         self.resolution_combo.setToolTip("Camera acquisition preset, not display scaling; click Apply parameters")
+        self.resolution_combo.currentIndexChanged.connect(self._resolution_selection_changed)
         form.addRow(QLabel("Resolution / 分辨率"))
         form.addRow(self.resolution_combo)
         self.float_controls = {}
@@ -418,7 +425,12 @@ class CameraWindow(QWidget):
         sidebar.addWidget(hint)
         sidebar.addStretch()
         row = QHBoxLayout()
-        row.addWidget(self.preview, 1)
+        image_panel = QWidget()
+        image_layout = QVBoxLayout(image_panel)
+        image_layout.setContentsMargins(0, 0, 0, 0)
+        image_layout.addWidget(self.resolution_info)
+        image_layout.addWidget(self.preview, 1)
+        row.addWidget(image_panel, 1)
         sidebar_widget = QWidget()
         sidebar_widget.setLayout(sidebar)
         sidebar_scroll = QScrollArea()
@@ -668,11 +680,21 @@ class CameraWindow(QWidget):
     @Slot(object)
     def _set_parameters(self, values):
         self._capabilities = values
+        self._active_resolution_id = values.get('resolution_id')
+        self._active_resolution_label = next(
+            (p['label'] for p in values.get('resolutions', []) if p['id'] == self._active_resolution_id),
+            'current/custom mode')
         self.resolution_combo.clear()
         for preset in values.get("resolutions", []):
             self.resolution_combo.addItem(preset["label"], preset["id"])
         self.resolution_combo.setCurrentIndex(self.resolution_combo.findData(values.get("resolution_id")))
         self.resolution_combo.setEnabled(bool(values.get("resolutions")))
+        geometry = values.get('acquisition_geometry') or {}
+        width = geometry.get('iWidth', geometry.get('Width'))
+        height = geometry.get('iHeight', geometry.get('Height'))
+        if width and height:
+            self._native_frame_size = (int(width), int(height))
+        self._update_resolution_info()
         self.manual_exposure_button.setEnabled(values.get("auto_exposure") is not None and values.get("exposure") is not None)
         for key in self.float_controls:
             node = values.get(key)
@@ -692,6 +714,25 @@ class CameraWindow(QWidget):
             check.setChecked(bool(values.get(key)))
             check.blockSignals(False)
         self._update_exposure_enabled()
+
+    def _resolution_selection_changed(self, *_):
+        self._update_resolution_info()
+
+    def _update_resolution_info(self, frame_size=None):
+        current = ' × '.join(map(str, self._native_frame_size)) if self._native_frame_size else 'unknown'
+        selected_id = self.resolution_combo.currentData()
+        pending = self._is_open and selected_id is not None and selected_id != self._active_resolution_id
+        if pending:
+            selected = self.resolution_combo.currentText()
+            action = f' · Selected / 已选择: {selected} — pending Apply / 待应用'
+        elif self._active_resolution_label:
+            action = f' · Active / 当前: {self._active_resolution_label}'
+        else:
+            action = ''
+        self.resolution_info.setText(
+            f'Camera output / 相机原始输出: {current} px{action}. '
+            'The displayed preview is scaled to fit; after a mode change, compare native dimensions/FOV, not window size. '
+            '预览会缩放适配窗口；分辨率切换后请比较原始尺寸和视野。')
 
     def _choose_manual_exposure(self):
         self.auto_exposure.setChecked(False)

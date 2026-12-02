@@ -117,8 +117,12 @@ applied and then resumes if it was running. This GE502M exposes:
 | 1296 × 972 | BIN2X2 |
 
 The preview image is scaled to fit the window; native acquisition uses the
-selected preset. ROI can crop the field of view. Recheck the fiducial/crosshair
-alignment when changing presets; a resolution change is not a camera calibration.
+selected preset. A banner above the image reports the actual native output size,
+active preset, and any selected-but-not-applied preset. A resolution combo change
+is only pending until **Apply parameters** is clicked. After Apply, compare the
+native-size banner and the scene/FOV, not the displayed window size. ROI can crop
+the field of view, and binning reduces spatial resolution. Recheck fiducial/
+crosshair alignment after changing presets.
 
 选择相机 → **Open camera（打开）** → **Start live view（实时预览）**。
 曝光、增益、伽马和对比度支持横向拖动滑块，实时生效，无需逐次点击应用。

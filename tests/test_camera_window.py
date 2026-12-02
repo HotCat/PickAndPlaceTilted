@@ -24,6 +24,7 @@ class FakeCamera:
         self.is_open = False
         self.is_streaming = False
         self.resolution = (1600, 1200)
+        self.resolution_id = 0
         self.thread_ids = set()
         self.applied = None
         self.apply_history = []
@@ -49,7 +50,11 @@ class FakeCamera:
 
     def parameters(self):
         self.record()
-        return {"exposure": {"value": 30000., "min": 100., "max": 1000000.},
+        return {"resolution_id": self.resolution_id,
+                "resolutions": [{"id": 0, "label": "1600 × 1200 — full"},
+                                {"id": 1, "label": "800 × 600 — bin2x2"}],
+                "acquisition_geometry": {"Width": self.resolution[0], "Height": self.resolution[1]},
+                "exposure": {"value": 30000., "min": 100., "max": 1000000.},
                 "gain": {"value": 3.5, "min": 0., "max": 24.}, "gamma": None,
                 "auto_exposure": False, "reverse_x": False, "reverse_y": None}
 
@@ -60,6 +65,9 @@ class FakeCamera:
             raise RuntimeError('Fake parameter write blocked')
         self.applied = values
         self.apply_history.append(dict(values))
+        if 'resolution_id' in values:
+            self.resolution_id = values['resolution_id']
+            self.resolution = (1600, 1200) if self.resolution_id == 0 else (800, 600)
 
     def start_live(self):
         self.record()
@@ -71,7 +79,7 @@ class FakeCamera:
 
     def capture_frame(self, timeout_ms=200):
         self.record()
-        return np.full((1200, 1600, 3), 9, np.uint8)
+        return np.full((self.resolution[1], self.resolution[0], 3), 9, np.uint8)
 
     def snapshot(self):
         self.record()
@@ -211,6 +219,24 @@ class CameraWindowTests(unittest.TestCase):
         self.window._set_parameters(self.fake.parameters())
         QTest.qWait(150)
         self.assertEqual(self.fake.apply_history, [])  # readback never writes
+
+    def test_resolution_apply_updates_native_size_indicator_while_preview_display_stays_fit(self):
+        self.open_camera()
+        self.window.live_button.click()
+        self.wait_until(lambda: self.window._is_live and not self.window._busy)
+        self.assertIn('1600 × 1200 px', self.window.resolution_info.text())
+        self.window.resolution_combo.setCurrentIndex(1)
+        self.assertIn('pending Apply', self.window.resolution_info.text())
+        self.assertEqual(self.fake.resolution, (1600, 1200))
+        self.window.apply_button.click()
+        self.wait_until(lambda: self.fake.resolution == (800, 600) and not self.window._busy)
+        self.assertIn('800 × 600 px', self.window.resolution_info.text())
+        self.assertIn('800 × 600 — bin2x2', self.window.resolution_info.text())
+        self.assertTrue(self.fake.is_streaming)
+        self.window._show_preview(np.zeros((480, 640, 3), np.uint8))  # display-only downscaled frame
+        self.assertEqual(self.window._preview_image.width(), 640)
+        self.assertIn('800 × 600 px', self.window.resolution_info.text())
+        self.assertIn('800 × 600 px', self.window.resolution_info.text())
 
     def test_close_during_snapshot_waits_for_worker_and_discards_late_frame(self):
         self.open_camera()
