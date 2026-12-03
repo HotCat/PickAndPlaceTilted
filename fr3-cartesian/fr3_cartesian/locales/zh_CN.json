@@ -568,5 +568,7 @@
   "Rotation jog exceeds the configured angular step": "旋转点动超出设定角度步长",
   "+RZ / −RZ rotates at the current TCP position about the selected frame’s +Z axis. Rotation travel limit sets each angular step; hold mode repeats only while the button is held. The same press/release stop behavior applies.": "+RZ / −RZ 在当前 TCP 位置绕所选坐标系 +Z 轴旋转。“旋转行程限制”设置每次角度步长；按住模式仅在持续按住时重复。松开按钮会停止。",
   "Rotational jog completed": "旋转点动完成",
-  "Local camera link ready on 127.0.0.1:{port}": "本地相机连接已就绪：127.0.0.1:{port}"
+  "Local camera link ready on 127.0.0.1:{port}": "本地相机连接已就绪：127.0.0.1:{port}",
+  "Allow reviewed camera verification moves while this window is unfocused": "允许在此窗口失去焦点时执行已审核的相机验证移动",
+  "Check this before switching to Planar camera calibration. Studio will keep Cartesian motion enabled while unfocused only for its tokenized local camera link; held jogs still stop on focus loss, and every camera move must be explicitly confirmed and pass the same plane and travel checks.": "切换到平面相机标定前请勾选此项。窗口失去焦点时，Studio 仅为带令牌的本地相机连接保持笛卡尔运动启用；按住的点动仍会在失焦时停止，且每次相机移动都必须明确确认并通过相同的平面和行程检查。"
 }

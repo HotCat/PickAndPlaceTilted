@@ -42,6 +42,60 @@ def test_launcher_initial_settings_and_stdout_do_not_connect_robot(tmp_path, cap
         app.processEvents()
 
 
+def test_reviewed_camera_permission_preserves_cartesian_arm_on_window_deactivate(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'camera-focus.ini'), QSettings.IniFormat),
+                        backend='simulator')
+    try:
+        # Simulate a manually enabled arm after all readiness checks; the test
+        # focuses on focus-loss policy and deliberately avoids robot motion.
+        window.arm.blockSignals(True)
+        window.arm.setChecked(True)
+        window.arm.blockSignals(False)
+        window.camera_unfocused_motion.setChecked(True)
+        window.event(QEvent(QEvent.WindowDeactivate))
+        assert window.arm.isChecked()
+
+        window.camera_unfocused_motion.setChecked(False)
+        window.event(QEvent(QEvent.WindowDeactivate))
+        assert not window.arm.isChecked()
+    finally:
+        window.connected = False
+        window.close()
+        app.processEvents()
+
+
+def test_camera_bridge_requires_explicit_unfocused_permission(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'camera-link-focus.ini'), QSettings.IniFormat),
+                        backend='simulator')
+    try:
+        from fr3_cartesian.worker import Session
+        plane = Plane.teach('camera-test', [[0, 0, 0], [100, 0, 0], [0, 100, 0]])
+        window.current_plane = lambda: plane
+        window.connected = True
+        window.client.simulation = False
+        window.state = Session().read()
+        window.state.update(tcp=[20., 20., 10., 0., 0., 0.], safe=True, errors=[0, 0], enabled=True,
+                            stopped=True, program_stopped=True, mode=1, user=0, tool=1)
+        window.state_time = time.monotonic()
+        window.tool_applied = True
+        window.orientation = [0., 0., 0.]
+        window.axes_verified.setChecked(True)
+        window.arm.blockSignals(True); window.arm.setChecked(True); window.arm.blockSignals(False)
+        monkeypatch.setattr(window, 'isActiveWindow', lambda: False)
+
+        assert window.robot_link_snapshot()['motion_ready'] is False
+        window.camera_unfocused_motion.setChecked(True)
+        snapshot = window.robot_link_snapshot()
+        assert snapshot['motion_ready'] is True
+        assert snapshot['camera_focus_authorized'] is True
+    finally:
+        window.connected = False
+        window.close()
+        app.processEvents()
+
+
 def test_auto_plane_alignment_sends_in_place_rotation_and_locks_confirmed_orientation(tmp_path, monkeypatch):
     from fr3_cartesian.geometry import rotation, perpendicular_tool_orientation
     from fr3_cartesian.worker import Session

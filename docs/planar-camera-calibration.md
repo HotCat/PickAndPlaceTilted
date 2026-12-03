@@ -10,6 +10,10 @@ locally; it remains the only process that can issue robot commands.
 1. Connect the real FR3 in FR3 Studio. Apply and verify the TCP, select the
    intended calibrated workpiece plane, lock the camera/TCP orientation, and
    enable Cartesian motion after checking the axes and travel limits.
+   Before switching focus to the camera preview, also check **Allow reviewed
+   camera verification moves while this window is unfocused** in XYZ controls.
+   Without this explicit per-session permission, FR3 Studio disarms Cartesian
+   motion when it loses focus and the preview cannot request a robot move.
 2. Place the fixed fiducial chessboard on that plane. Keep its pose fixed and
    keep camera focus, lens, image mode, exposure/resolution and TCP orientation
    unchanged for the entire calibration.
@@ -59,7 +63,10 @@ independent physical travel limits and inspect the actual robot motion.
 且只有 FR3 Studio 能发送机器人运动指令。
 
 连接真实机器人，应用并验证 TCP，选择正确的工件平面，锁定相机/TCP 姿态，并检查
-轴向和行程后启用笛卡尔运动。棋盘固定在工件平面上；整个采集过程中保持棋盘不动、
+轴向和行程后启用笛卡尔运动。切换到相机预览前，还需在 XYZ 控制中勾选
+**Allow reviewed camera verification moves while this window is unfocused**。如果未明确启用，
+FR3 Studio 会在窗口失去焦点时禁用笛卡尔运动，相机预览也就不能请求机器人移动。
+棋盘固定在工件平面上；整个采集过程中保持棋盘不动、
 TCP 姿态不变，并保持相机焦距、镜头、分辨率和成像模式不变。内角点数量可编辑，
 默认 **11×8**，格距默认 **1.5 mm**。机器人停止后，在 XY 平面内移动到至少六个
 分布较广的位置，每个位置采集一张包含完整棋盘的原始分辨率图像。程序将检测到的

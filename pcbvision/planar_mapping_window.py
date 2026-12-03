@@ -206,6 +206,12 @@ class PlanarMappingWindow(QDialog):
             return 'Capture requires FR3 Studio connected to the real robot; simulator samples are disabled.'
         if not state.get('capture_ready'):
             return 'FR3 is not capture-ready: verify stopped/manual state, applied TCP, selected calibrated plane, and locked orientation.'
+        if not state.get('cartesian_enabled'):
+            return 'TCP and plane are ready. Switch to FR3 Studio → XYZ controls, check “Allow reviewed camera verification moves while this window is unfocused”, enable Cartesian motion, then return here.'
+        if not state.get('axes_verified'):
+            return 'Review and verify the selected plane directions and travel limits in FR3 Studio.'
+        if not state.get('camera_focus_authorized'):
+            return 'Studio disabled Cartesian motion on focus loss. In XYZ controls, check “Allow reviewed camera verification moves while this window is unfocused” before returning to this window.'
         pos = state.get('plane_xyz') or []
         return f"Ready · plane {state.get('plane_name')} · TCP plane XY {pos[:2]} mm · {state.get('camera_name','')}"
 
@@ -343,7 +349,7 @@ class PlanarMappingWindow(QDialog):
                 raise ValueError('Camera serial, resolution or mirror settings differ from the fitted calibration')
             cap = min(self.move_cap.value(), float(state.get('linear_travel_limit_mm') or 0), 10.)
             if not state.get('motion_ready'):
-                raise ValueError('FR3 Studio is not motion-ready. Enable Cartesian motion and verify plane axes/limits.')
+                raise ValueError(self._state_summary(state))
             if distance < .05 or distance > cap:
                 raise ValueError(f'Calculated move {distance:.2f} mm exceeds the configured verification cap {cap:.1f} mm; recapture a closer target or raise the cap carefully.')
             text = (f'Move TCP by workpiece-plane ΔX={dx:.2f} mm, ΔY={dy:.2f} mm '

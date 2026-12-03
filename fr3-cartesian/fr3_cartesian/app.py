@@ -620,6 +620,9 @@ class MainWindow(QMainWindow):
         self.arm = self.checkbox('Enable Cartesian motion')
         self.arm.toggled.connect(self.arm_changed)
         box.addWidget(self.arm)
+        self.camera_unfocused_motion = self.checkbox('Allow reviewed camera verification moves while this window is unfocused')
+        box.addWidget(self.camera_unfocused_motion)
+        box.addWidget(self.paragraph('Check this before switching to Planar camera calibration. Studio will keep Cartesian motion enabled while unfocused only for its tokenized local camera link; held jogs still stop on focus loss, and every camera move must be explicitly confirmed and pass the same plane and travel checks.'))
         row = QHBoxLayout()
         self.step = number(.1, 10, 1, 2, ' mm')
         self.speed = number(.5, 10, 3, 1, ' %')
@@ -1253,8 +1256,10 @@ class MainWindow(QMainWindow):
             state.get('stopped') and state.get('program_stopped') and state.get('mode') == 1 and
             state.get('user') == 0 and self.tool_applied and self.orientation is not None and
             plane is not None and plane.reference == 'robot_base' and not self.client.busy)
+        camera_focus_authorized = bool(self.isActiveWindow() or self.camera_unfocused_motion.isChecked())
         return dict(protocol=1, available=controller_ready, capture_ready=controller_ready,
-            motion_ready=bool(controller_ready and self.arm.isChecked() and self.axes_verified.isChecked()),
+            motion_ready=bool(controller_ready and self.arm.isChecked() and self.axes_verified.isChecked()
+                              and camera_focus_authorized),
             real_robot=real, fresh=fresh, safe=safe,
             tcp=list(state['tcp']) if fresh else None, plane_xyz=plane_xyz,
             tcp_rpy=list(state['tcp'][3:]) if fresh else None,
@@ -1264,6 +1269,9 @@ class MainWindow(QMainWindow):
             controller_manual=bool(fresh and state.get('mode') == 1),
             controller_stopped=bool(fresh and state.get('stopped') and state.get('program_stopped')),
             cartesian_enabled=bool(self.arm.isChecked()),
+            axes_verified=bool(self.axes_verified.isChecked()),
+            camera_unfocused_motion=bool(self.camera_unfocused_motion.isChecked()),
+            camera_focus_authorized=camera_focus_authorized,
             linear_travel_limit_mm=float(self.base_linear_limit.value()) if hasattr(self, 'base_linear_limit') else 0.)
 
     @Slot(object, object)
@@ -2127,7 +2135,7 @@ class MainWindow(QMainWindow):
                 self.disarm()  # Release the arrow; keep the verified connection.
             elif ((self.client.pending and self.client.pending[1] == 'move') or self.repeat_direction):
                 self.stop(reason=Message('Application focus lost during a plane move'))
-            elif self.arm.isChecked():
+            elif self.arm.isChecked() and not self.camera_unfocused_motion.isChecked():
                 self.disarm()
         return super().event(event)
 
