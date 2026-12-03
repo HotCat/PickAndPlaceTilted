@@ -16,7 +16,8 @@ from PySide6.QtWidgets import (
 
 from .client import RobotClient
 from .geometry import (Plane, calibrate_pivot, checked_target, check_current_plane_position,
-                       checked_sequence_target, check_pick_point, perpendicular_tool_orientation)
+                       checked_sequence_target, check_pick_point, perpendicular_tool_orientation,
+                       rotate_about_axis)
 from .i18n import LANGUAGES, translate
 from .messages import Message, OperatorValueError, error_message
 from .persistence import read_calibration, write_calibration
@@ -85,6 +86,7 @@ class MainWindow(QMainWindow):
         self.orientation = None
         self.saved_orientation = None
         self.orientation_alignment_pending = False
+        self.rotation_jog_pending = False
         self.capture_kind = None
         self.demo_pending = None
         self.repeat_direction = None
@@ -634,6 +636,18 @@ class MainWindow(QMainWindow):
             self.arrows.append(b)
         pad.addWidget(self.label('XY plane'), 1, 1, alignment=Qt.AlignCenter)
         box.addLayout(pad)
+        rotation_pad = QHBoxLayout()
+        self.rz_minus_button = self.pushbutton('−RZ')
+        self.rz_plus_button = self.pushbutton('+RZ')
+        for button, direction in ((self.rz_minus_button, -1), (self.rz_plus_button, 1)):
+            button.setMinimumHeight(42)
+            button.setFocusPolicy(Qt.NoFocus)
+            button.pressed.connect(lambda d=direction, b=button: self.arrow_pressed(3, d, b))
+            button.released.connect(self.arrow_released)
+            rotation_pad.addWidget(button)
+        rotation_pad.addWidget(self.label('Rotate about selected frame +Z; release to stop'))
+        box.addLayout(rotation_pad)
+        box.addWidget(self.paragraph('+RZ / −RZ rotates at the current TCP position about the selected frame’s +Z axis. Rotation travel limit sets each angular step; hold mode repeats only while the button is held. The same press/release stop behavior applies.'))
         box.addWidget(self.paragraph('The alignment control rotates the TCP in place so its +Z axis is perpendicular to the selected plane. It chooses the nearer plane-normal direction and preserves the current tool roll where possible. Review clearance before using it. After alignment, hold an arrow to move up to the step limit; release to request an immediate stop. Hold mode repeats 1 mm steps only while pressed. Each jog preserves the aligned orientation.'))
         row = QHBoxLayout()
         self.targets = [number(-2000, 2000, 0) for _ in range(3)]
@@ -1050,6 +1064,7 @@ class MainWindow(QMainWindow):
     def failure(self, text):
         was_connected = self.connected
         self.orientation_alignment_pending = False
+        self.rotation_jog_pending = False
         self.task_running = False
         self.task_path = []
         self.repeat_direction = None
@@ -1067,6 +1082,7 @@ class MainWindow(QMainWindow):
 
     def move_rejected(self, message):
         self.orientation_alignment_pending = False
+        self.rotation_jog_pending = False
         self.task_running = False
         self.task_path = []
         self.disarm()
@@ -1174,6 +1190,12 @@ class MainWindow(QMainWindow):
                 self.saved_orientation = list(self.orientation)
                 self.orientation_label.setText(' / '.join(f'{value:.2f}°' for value in self.orientation))
                 self.log('TCP aligned perpendicular to the selected plane and orientation locked.')
+            elif method == 'move' and self.rotation_jog_pending:
+                self.rotation_jog_pending = False
+                self.orientation = list(state['tcp'][3:])
+                self.saved_orientation = list(self.orientation)
+                self.orientation_label.setText(' / '.join(f'{value:.2f}°' for value in self.orientation))
+                self.log('Rotational jog completed')
             else:
                 self.log('Plane jog stopped on release' if method == 'move' and state.get('plane_jog_stopped') else
                          'Blended transit completed' if method == 'move_blended_route' else 'Linear move completed')
@@ -1752,15 +1774,40 @@ class MainWindow(QMainWindow):
     def send_step(self, axis, direction):
         plane = self.current_plane()
         if plane and self.state:
+            if axis == 3:
+                return self.send_rotation_step(direction)
             xyz = self.motion_coordinates()
             xyz[axis] += direction * (1 if self.hold.isChecked() else self.step.value())
             return self.send_move(xyz, jog=self.plane_arrow_held)
         return False
 
+    def send_rotation_step(self, direction):
+        """Jog TCP yaw around selected-frame +Z while holding position."""
+        if self.orientation is None:
+            self.log('Align TCP +Z to the selected plane before using RZ jog.')
+            return False
+        plane = self.current_plane()
+        if plane is None or self.state is None:
+            return False
+        axis = [0., 0., 1.] if self.motion_frame.currentIndex() == 1 else list(plane.basis[2])
+        increment = self.base_rotation_limit.value()
+        target_orientation = rotate_about_axis(self.orientation, axis, direction * increment)
+        accepted = self.send_move(self.motion_coordinates(), jog=self.plane_arrow_held,
+                                   orientation=target_orientation, rotation_step=increment)
+        if accepted:
+            # The next held step starts from the newly commanded attitude. The
+            # worker completion still reports the measured final pose, so a
+            # controller-side rounding/error cannot accumulate silently.
+            self.orientation = target_orientation
+            self.saved_orientation = list(target_orientation)
+            self.rotation_jog_pending = True
+        return accepted
+
     def move_target(self):
         self.send_move([w.value() for w in self.targets])
 
-    def send_move(self, target, speed=None, jog=False, orientation=None, sequence=None):
+    def send_move(self, target, speed=None, jog=False, orientation=None, sequence=None,
+                  rotation_step=0):
         if not self.arm.isChecked() or self.client.busy:
             return False
         try:
@@ -1770,7 +1817,8 @@ class MainWindow(QMainWindow):
             orientation = self.orientation if orientation is None else orientation
             if sequence is None:
                 plane_target = self.motion_target_to_plane(target)
-                checked_target(plane, self.state['tcp'], plane_target, orientation, self.limits())
+                checked_target(plane, self.state['tcp'], plane_target, orientation, self.limits(),
+                               rotation_step=rotation_step)
             else:
                 plane_target = target
                 if sequence == 'pick':
@@ -1778,6 +1826,8 @@ class MainWindow(QMainWindow):
                 checked_sequence_target(self.state['tcp'], [*plane.to_base(target), *orientation])
             args = dict(plane=asdict(plane), target=plane_target, orientation=orientation,
                         bounds=self.limits(), speed=self.speed.value() if speed is None else speed)
+            if rotation_step:
+                args['rotation_step'] = rotation_step
             if sequence is not None:
                 args['sequence'] = sequence
             accepted = self.client.start_plane_jog(args) if jog else self.client.call('move', args)
@@ -1792,6 +1842,7 @@ class MainWindow(QMainWindow):
         self.log('Stop requested: {reason}', reason=reason or Message('Manual stop request'))
         self.task_running = False
         self.orientation_alignment_pending = False
+        self.rotation_jog_pending = False
         self.task_path = []
         self.repeat_direction = None
         self.active_jog = None

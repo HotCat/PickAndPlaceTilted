@@ -30,6 +30,27 @@ def rpy(matrix):
     return np.degrees([x, y, z]).tolist()
 
 
+def rotate_about_axis(orientation, axis, degrees):
+    """Rotate a TCP attitude about a fixed robot-base axis.
+
+    ``axis`` is expressed in robot-base coordinates, so a Workpiece +RZ jog
+    follows the calibrated plane normal while Robot base +RZ follows base Z.
+    Position is unchanged; callers still run the normal Cartesian safety and
+    orientation-change checks before sending the target.
+    """
+    current = rotation(orientation)
+    unit = vector(axis, 3)
+    length = float(np.linalg.norm(unit))
+    if length < 1e-9:
+        raise OperatorValueError('Rotation axis must be nonzero')
+    unit /= length
+    angle = math.radians(float(degrees))
+    x, y, z = unit
+    skew = np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
+    turn = np.eye(3) * math.cos(angle) + (1-math.cos(angle))*np.outer(unit, unit) + math.sin(angle)*skew
+    return rpy(turn @ current)
+
+
 def tcp_from_flange(flange, tool):
     f, t = vector(flange, 6), vector(tool, 6)
     return np.r_[f[:3] + rotation(f[3:]) @ t[:3],
@@ -161,7 +182,8 @@ def check_current_plane_position(plane, current_base, bounds):
     return start
 
 
-def checked_target(plane, current_base, target, orientation, bounds, max_distance=100):
+def checked_target(plane, current_base, target, orientation, bounds, max_distance=100,
+                  rotation_step=0):
     xyz = vector(target, 3)
     current = vector(current_base, 6)
     check_current_plane_position(plane, current, bounds)
@@ -173,7 +195,14 @@ def checked_target(plane, current_base, target, orientation, bounds, max_distanc
         raise OperatorValueError("Single move exceeds {max_distance:g} mm; use smaller moves", max_distance=max_distance)
     difference = rotation(current[3:]).T @ rotation(orientation)
     angle = math.degrees(math.acos(float(np.clip((np.trace(difference)-1)/2, -1, 1))))
-    if angle > 1:
+    if rotation_step:
+        if not 0 < rotation_step <= 10:
+            raise OperatorValueError('Rotation jog step must be between 0 and 10 degrees')
+        if np.linalg.norm(result[:3] - current[:3]) > .5:
+            raise OperatorValueError('Rotation jog must keep the TCP position fixed')
+        if angle > rotation_step + .1:
+            raise OperatorValueError('Rotation jog exceeds the configured angular step')
+    elif angle > 1:
         raise OperatorValueError("Tool orientation changed; lock the current orientation again")
     return result
 

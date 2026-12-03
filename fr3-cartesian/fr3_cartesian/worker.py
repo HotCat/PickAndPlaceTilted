@@ -532,7 +532,8 @@ class Session:
             check(self.robot.StopJOG(stop_ref), "StopJOG")
         return self.read()
 
-    def move(self, plane, target, orientation, bounds, speed, jog_token=None, sequence=None):
+    def move(self, plane, target, orientation, bounds, speed, jog_token=None, sequence=None,
+             rotation_step=0):
         state = self.ready(motion=True)
         if plane.get('reference') != 'robot_base':
             raise MoveRejected("This plane was captured with the old coordinate-frame bug. Load a recovered base-frame calibration or reteach the plane before using it.")
@@ -558,7 +559,8 @@ class Session:
             if sequence not in (None, 'pick', 'transfer') or (sequence is not None and jog_token is not None):
                 raise OperatorValueError('Invalid sequence motion request')
             if sequence is None:
-                pose = checked_target(frame, state['tcp'], target, orientation, bounds)
+                pose = checked_target(frame, state['tcp'], target, orientation, bounds,
+                                      rotation_step=rotation_step)
             else:
                 # A recipe explicitly teaches full base TCP poses. Retain those
                 # orientations and check the pickup box only on source moves.

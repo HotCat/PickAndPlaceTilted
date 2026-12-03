@@ -559,5 +559,13 @@
   "Invalid saved camera workplane calibration": "已保存的相机工件平面标定无效",
   "Invalid saved hand-eye observations": "已保存的手眼观测数据无效",
   "Pose set has too little rotation diversity. Capture the fixed board at varied robot orientations, tilting about two axes": "姿态集的旋转多样性不足。请在棋盘固定时改变机器人姿态，并绕两个方向倾斜",
-  "The selected intrinsics file has invalid K/D parameters": "所选内参文件中的 K/D 参数无效"
+  "The selected intrinsics file has invalid K/D parameters": "所选内参文件中的 K/D 参数无效",
+  "Align TCP +Z to the selected plane before using RZ jog.": "使用 RZ 点动前，请先将 TCP +Z 对齐到所选平面。",
+  "Rotate about selected frame +Z; release to stop": "绕所选坐标系 +Z 旋转；松开即停止",
+  "Rotation axis must be nonzero": "旋转轴不能为零",
+  "Rotation jog step must be between 0 and 10 degrees": "旋转点动角度必须在 0 到 10 度之间",
+  "Rotation jog must keep the TCP position fixed": "旋转点动必须保持 TCP 位置不变",
+  "Rotation jog exceeds the configured angular step": "旋转点动超出设定角度步长",
+  "+RZ / −RZ rotates at the current TCP position about the selected frame’s +Z axis. Rotation travel limit sets each angular step; hold mode repeats only while the button is held. The same press/release stop behavior applies.": "+RZ / −RZ 在当前 TCP 位置绕所选坐标系 +Z 轴旋转。“旋转行程限制”设置每次角度步长；按住模式仅在持续按住时重复。松开按钮会停止。",
+  "Rotational jog completed": "旋转点动完成"
 }

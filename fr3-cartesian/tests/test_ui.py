@@ -53,9 +53,11 @@ def test_auto_plane_alignment_sends_in_place_rotation_and_locks_confirmed_orient
         plane = Plane.teach('tilted', [[300, 0, 200], [400, 20, 200], [280, 100, 210]])
         window.planes = [plane]
         window.sync_planes()
+        window.motion_frame.setCurrentIndex(0)
         window.connected = True
         window.tool_applied = True
         window.source = 'simulation'
+        window.client.simulation = True
         window.tool_result = {'tool': [0., 0., 0., 0., 0., 0.]}
         window.state = Session().read()
         window.state.update(tcp=[300, 0, 200, 0, 0, 0], safe=True, errors=[0, 0], enabled=True,
@@ -79,6 +81,60 @@ def test_auto_plane_alignment_sends_in_place_rotation_and_locks_confirmed_orient
         assert window.saved_orientation == pytest.approx(expected)
         assert not window.orientation_alignment_pending
         assert 'perpendicular' in window.messages.toPlainText().splitlines()[-1]
+    finally:
+        window.connected = False
+        window.close()
+
+
+def test_xyz_rz_jog_rotates_about_selected_frame_z_and_stops_on_release(tmp_path, monkeypatch):
+    from fr3_cartesian.geometry import rotation, perpendicular_tool_orientation
+    from fr3_cartesian.worker import Session
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'rz-jog.ini'), QSettings.IniFormat))
+    calls = []
+    monkeypatch.setattr(window.client, 'start_plane_jog', lambda args: calls.append(('jog', args)) or True)
+    monkeypatch.setattr(window.client, 'end_plane_jog', lambda: calls.append(('stop', None)))
+    try:
+        plane = Plane.teach('tilted', [[300, 0, 200], [400, 30, 200], [280, 100, 220]])
+        window.planes = [plane]
+        window.sync_planes()
+        window.motion_frame.setCurrentIndex(0)
+        window.connected = True
+        window.tool_applied = True
+        window.source = 'simulation'
+        window.client.simulation = True
+        window.tool_result = {'tool': [0., 0., 0., 0., 0., 0.]}
+        window.orientation = perpendicular_tool_orientation(plane, [180, 0, 0])
+        window.state = Session().read()
+        position = plane.to_base([20, 30, 5])
+        window.state.update(tcp=[*position, *window.orientation], safe=True, errors=[0, 0],
+                            enabled=True, stopped=True, program_stopped=True, mode=1, user=0,
+                            tool=1, tcp_verified=True, tool_offset=[0., 0., 0., 0., 0., 0.])
+        window.state_time = time.monotonic()
+        window.axes_verified.setChecked(True)
+        window.arm.setChecked(True)
+        window.state['tcp'] = [*position, *window.orientation]
+        window.base_rotation_limit.setValue(2)
+        initial_orientation = list(window.orientation)
+        window.motion_frame.setCurrentIndex(0)
+        assert window.motion_frame.currentIndex() == 0
+
+        window.arrow_pressed(3, 1, window.rz_plus_button)
+        assert calls[-1][0] == 'jog'
+        args = calls[-1][1]
+        assert args['rotation_step'] == 2
+        assert args['target'] == pytest.approx([20, 30, 5])
+        before = rotation(initial_orientation)
+        after = rotation(args['orientation'])
+        delta = after @ before.T
+        assert np.trace(delta) > 2.99
+        assert not np.allclose(after, before)
+        window.arrow_released()
+        assert calls[-1] == ('stop', None)
+        measured = dict(window.state, tcp=[*position, 180, 0, 1.9])
+        window.completed('move', measured)
+        assert window.orientation == pytest.approx(measured['tcp'][3:])
+        assert not window.rotation_jog_pending
     finally:
         window.connected = False
         window.close()

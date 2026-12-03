@@ -1,7 +1,8 @@
 import numpy as np
 import pytest
 from fr3_cartesian.geometry import (Plane, calibrate_pivot, checked_target, rotation, rpy,
-                                    tcp_from_flange, pose_to_base, perpendicular_tool_orientation)
+                                    tcp_from_flange, pose_to_base, perpendicular_tool_orientation,
+                                    rotate_about_axis)
 
 
 def contact_poses():
@@ -68,6 +69,15 @@ def test_auto_plane_alignment_rejects_legacy_plane_reference():
     plane = Plane.teach('legacy', [[0, 0, 0], [100, 0, 0], [0, 100, 0]], 'legacy_workpiece_unknown')
     with pytest.raises(ValueError, match='old coordinate-frame bug'):
         perpendicular_tool_orientation(plane, [180, 0, 0])
+
+
+def test_rotate_about_selected_axis_uses_right_handed_active_rotation():
+    np.testing.assert_allclose(rotate_about_axis([0, 0, 0], [0, 0, 1], 90),
+                               [0, 0, 90], atol=1e-9)
+    tilted = Plane.teach('tilted', [[0, 0, 0], [100, 30, 0], [0, 90, 40]])
+    before = rotation([20, 30, 40])
+    after = rotation(rotate_about_axis([20, 30, 40], tilted.basis[2], 7))
+    assert np.trace(after @ before.T) == pytest.approx(1+2*np.cos(np.radians(7)))
 
 
 @pytest.mark.parametrize('points', [ [[0,0,0],[0,0,0],[0,100,0]], [[0,0,0],[100,0,0],[200,0,0]] ])
