@@ -410,6 +410,12 @@ class CameraWindowTests(unittest.TestCase):
             self.assertAlmostEqual(dialog.square_mm.value(), 1.5)
             self.assertFalse(dialog.capture.isEnabled())
             self.assertFalse(dialog.move_button.isEnabled())
+            # A solved mapping and selected target expose the action even when
+            # Studio is unavailable; the click handler must reject safely.
+            dialog.fit = object()
+            dialog.target = [320., 240.]
+            dialog.refresh_robot_state()
+            self.assertTrue(dialog.move_button.isEnabled())
         finally:
             dialog.close()
 

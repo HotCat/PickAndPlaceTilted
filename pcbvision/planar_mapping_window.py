@@ -184,11 +184,21 @@ class PlanarMappingWindow(QDialog):
             self.latest_robot_state = state
             self.state_label.setText(self._state_summary(state))
             self.capture.setEnabled(bool(state.get('capture_ready') and self.camera._is_open and not self.camera._busy))
-            self.move_button.setEnabled(bool(self.fit and self.target and state.get('motion_ready')))
+            # Keep the action discoverable after calibration even when the
+            # controller still needs an operator readiness step. verify_move
+            # repeats all safety checks and reports the missing prerequisite.
+            can_calculate = bool(self.fit and self.target)
+            self.move_button.setEnabled(can_calculate)
+            self.move_button.setToolTip('Click to calculate and review the correction. FR3 Studio must be motion-ready before a move is accepted.'
+                                        if can_calculate and not state.get('motion_ready') else '')
         except Exception as exc:
             self.latest_robot_state = None
             self.state_label.setText(f'FR3 Studio link unavailable: {exc}')
-            self.capture.setEnabled(False); self.move_button.setEnabled(False)
+            self.capture.setEnabled(False)
+            can_calculate = bool(self.fit and self.target)
+            self.move_button.setEnabled(can_calculate)
+            self.move_button.setToolTip('Click to calculate the correction; robot movement requires a live, motion-ready FR3 Studio connection.'
+                                        if can_calculate else '')
 
     @staticmethod
     def _state_summary(state):
@@ -304,6 +314,7 @@ class PlanarMappingWindow(QDialog):
                 + f"\nInliers: {sum(self.fit.inliers)}/{len(self.fit.inliers)} · RMS {self.fit.rms_mm:.3f} mm · max {self.fit.max_mm:.3f} mm\n"
                 + f"Pixel span: {self.fit.pixel_span} · plane span: {self.fit.robot_span_mm} mm")
             self.status.setText('Fit ready. Click a target pixel in the live frame, then review the bounded correction before commanding motion.')
+            self.refresh_robot_state()
         except Exception as exc:
             self.fit = None; self.fit_label.setText(str(exc)); self.status.setText('Affine fit failed.')
 
