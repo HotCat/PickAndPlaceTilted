@@ -419,6 +419,22 @@ class CameraWindowTests(unittest.TestCase):
         finally:
             dialog.close()
 
+    def test_planar_preview_draws_red_image_center_marker(self):
+        from PySide6.QtGui import QImage
+        from pcbvision.planar_mapping_window import FiducialView
+        view = FiducialView()
+        view.resize(520, 360)
+        view.set_frame(np.zeros((80, 100, 3), np.uint8))
+        rendered = QImage(view.size(), QImage.Format_RGB32)
+        rendered.fill(0)
+        view.render(rendered)
+        # The image is aspect-fitted inside 8 px margins, so its native pixel
+        # center lands a few pixels above/left of the widget center here.
+        center = rendered.pixelColor(view.width()//2-3, view.height()//2-3)
+        self.assertGreater(center.red(), 200)
+        self.assertLess(center.green(), 80)
+        self.assertLess(center.blue(), 80)
+
 
 if __name__ == "__main__":
     unittest.main()

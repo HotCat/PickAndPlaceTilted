@@ -85,6 +85,19 @@ class FiducialView(QWidget):
             for corner in self.corners:
                 x, y = point(corner)
                 painter.drawEllipse(round(x)-2, round(y)-2, 4, 4)
+        # The red target is fixed at the image center and remains visible on
+        # both live preview and captured frames. A dark under-stroke keeps it
+        # legible over bright or red fiducial patterns.
+        center = point([(self.image.width()-1)/2, (self.image.height()-1)/2])
+        cx, cy = round(center[0]), round(center[1])
+        painter.setPen(QPen(QColor('#10171e'), 5))
+        painter.drawLine(cx-16, cy, cx+16, cy)
+        painter.drawLine(cx, cy-16, cx, cy+16)
+        painter.drawEllipse(cx-8, cy-8, 16, 16)
+        painter.setPen(QPen(QColor('#ff3030'), 2))
+        painter.drawLine(cx-16, cy, cx+16, cy)
+        painter.drawLine(cx, cy-16, cx, cy+16)
+        painter.drawEllipse(cx-8, cy-8, 16, 16)
         for px, color in ((self.fiducial, '#42ff9a'), (self.selection, '#ffcc42')):
             if px is None:
                 continue
@@ -144,7 +157,7 @@ class PlanarMappingWindow(QDialog):
         self.state_label.setWordWrap(True)
         self.fit_label = QLabel('No fitted mapping')
         self.fit_label.setWordWrap(True)
-        self.target_label = QLabel('Click the live frame to select an image target.')
+        self.target_label = QLabel('Red crosshair = image center. Click the live frame to select a target pixel.')
         self.target = None
         self.move_cap = QDoubleSpinBox(); self.move_cap.setRange(.1, 10); self.move_cap.setDecimals(1); self.move_cap.setValue(2.0); self.move_cap.setSuffix(' mm max correction')
         self.move_button = QPushButton('Move selected pixel to image center… / 移动所选像素至图像中心…')
