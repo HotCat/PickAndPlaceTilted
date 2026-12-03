@@ -412,6 +412,7 @@ class CameraWindowTests(unittest.TestCase):
             self.assertFalse(dialog.move_button.isEnabled())
             # A solved mapping and selected target expose the action even when
             # Studio is unavailable; the click handler must reject safely.
+            dialog.intrinsics = object()
             dialog.fit = object()
             dialog.target = [320., 240.]
             dialog.refresh_robot_state()

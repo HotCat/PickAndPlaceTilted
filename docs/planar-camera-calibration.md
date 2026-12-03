@@ -20,13 +20,20 @@ locally; it remains the only process that can issue robot commands.
 3. Set the editable **inner-corner columns × rows** (default **11 × 8**) and
    square spacing (default **1.5 mm**). The square spacing is recorded as board
    metadata; the affine fit uses the known chessboard center and robot poses.
-4. Move the stopped robot to at least six well-spread XY positions. At every
+4. Click **Select matching intrinsics** and choose the fitted
+   `intrinsics.json` for this camera. The tool checks backend, serial, native
+   image size, resolution preset and mirror state. It applies the saved OpenCV
+   pinhole/Brown-5 K/D model to live preview and captured frames before
+   chessboard detection. The affine map, click coordinates and image center all
+   use that same undistorted pixel space. Changing camera mode or intrinsics
+   clears the collected views; capture a fresh set.
+5. Move the stopped robot to at least six well-spread XY positions. At every
    position keep the TCP orientation fixed and click **Capture stopped pose +
    native frame**. Every image must contain the full selected chessboard. The
    UI pairs its geometric center with the current TCP XY in the selected plane.
    Views are saved under
    `~/.local/share/pickplace-workbench/camera-calibration/planar-affine/<profile>/views/`.
-5. Click **Fit affine map**. The RANSAC fit needs six inliers and useful spread
+6. Click **Fit affine map**. The RANSAC fit needs six inliers and useful spread
    in both image and plane X/Y. Inspect the matrix, inlier count and residuals;
    delete bad views and collect better spread if needed. Save the profile to
    JSON. Keep the JSON and its `views/` directory together when moving it.
@@ -51,9 +58,11 @@ per-run token. FR3 Studio publishes a private session descriptor under
 This is a planar affine pixel-to-robot mapping, not a general 3-D hand-eye
 calibration and not a replacement for TCP or workpiece-plane calibration. It
 assumes a fixed board, fixed camera/TCP orientation, one selected workpiece
-plane, unchanged camera mode/focus, and a locally planar area. Perspective,
-lens distortion, changing height or tilt, and camera movement can invalidate
-the mapping. Use it for rough aiming and small verification corrections; retain
+plane, unchanged camera mode/focus, and a locally planar area. The selected
+intrinsic profile corrects lens distortion for its calibrated camera mode;
+incorrect or stale intrinsics can still bias the mapping. Perspective, changing
+height or tilt, and camera movement can invalidate the mapping. Use it for rough
+aiming and small verification corrections; retain
 independent physical travel limits and inspect the actual robot motion.
 
 ## 中文说明
@@ -66,6 +75,10 @@ independent physical travel limits and inspect the actual robot motion.
 轴向和行程后启用笛卡尔运动。切换到相机预览前，还需在 XYZ 控制中勾选
 **Allow reviewed camera verification moves while this window is unfocused**。如果未明确启用，
 FR3 Studio 会在窗口失去焦点时禁用笛卡尔运动，相机预览也就不能请求机器人移动。
+点击 **Select matching intrinsics**，选择与相机后端、序列号、原始分辨率、分辨率预设和
+镜像状态匹配的 `intrinsics.json`。程序会在实时预览和采集图像上应用保存的 OpenCV
+针孔/Brown-5 K/D 模型，然后检测棋盘。仿射映射、点击坐标和图像中心都使用同一套
+去畸变像素坐标。更改相机模式或内参后会清空已采集视图，需要重新采集。
 棋盘固定在工件平面上；整个采集过程中保持棋盘不动、
 TCP 姿态不变，并保持相机焦距、镜头、分辨率和成像模式不变。内角点数量可编辑，
 默认 **11×8**，格距默认 **1.5 mm**。机器人停止后，在 XY 平面内移动到至少六个
@@ -81,4 +94,4 @@ TCP 姿态不变，并保持相机焦距、镜头、分辨率和成像模式不�
 
 该功能是二维局部平面映射，并非通用三维手眼标定，也不能替代 TCP 或工件平面标定。
 它要求棋盘固定、相机/TCP 姿态固定、使用同一工件平面且相机模式和焦距不变；透视、
-镜头畸变、高度或倾角变化都可能导致映射失效。仅用于粗略瞄准和小范围验证移动。
+错误或过期的内参、高度或倾角变化都可能导致映射失效。仅用于粗略瞄准和小范围验证移动。

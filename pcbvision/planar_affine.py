@@ -8,7 +8,9 @@ orientation. Robot target motion remains the responsibility of FR3 Studio.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -31,6 +33,74 @@ class AffineFit:
     max_mm: float
     pixel_span: list[float]
     robot_span_mm: list[float]
+
+
+@dataclass
+class CameraIntrinsics:
+    """Validated OpenCV pinhole/Brown model bound to a camera acquisition mode."""
+    path: str
+    identity: dict
+    camera_matrix: list[list[float]]
+    distortion: list[float]
+    status: str
+    warnings: list[str]
+
+    @classmethod
+    def load(cls, path, camera):
+        """Load intrinsics only when camera serial/mode/flips exactly match."""
+        try:
+            data = json.loads(Path(path).read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'Cannot read intrinsic calibration: {exc}') from exc
+        if data.get('schema_version') != 1 or data.get('kind') != 'camera_intrinsics' or data.get('model') != 'opencv_pinhole_brown5':
+            raise ValueError('Select a supported fitted camera-intrinsics JSON profile')
+        identity = data.get('identity') or {}
+        checks = {
+            'backend': camera.get('backend', '').lower(),
+            'serial': camera.get('serial', ''),
+            'image_size': list(camera.get('native_size') or []),
+            'resolution_id': camera.get('resolution_id'),
+            'reverse_x': int(bool(camera.get('reverse_x'))),
+            'reverse_y': int(bool(camera.get('reverse_y'))),
+        }
+        for key, expected in checks.items():
+            actual = identity.get(key)
+            if key == 'backend' and isinstance(actual, str):
+                actual = actual.lower()
+            if key == 'image_size':
+                actual = list(actual or [])
+            if actual != expected:
+                raise ValueError(f'Intrinsic profile {key}={actual!r} does not match the open camera {expected!r}')
+        size = list(data.get('image_size') or [])
+        if size != checks['image_size']:
+            raise ValueError(f'Intrinsic image size {size} does not match current camera size {checks["image_size"]}')
+        matrix = np.asarray(data.get('K'), dtype=np.float64)
+        distortion = np.asarray(data.get('D'), dtype=np.float64).reshape(-1)
+        if matrix.shape != (3, 3) or distortion.shape != (5,) or not np.isfinite(matrix).all() or not np.isfinite(distortion).all():
+            raise ValueError('Intrinsic profile has invalid K or Brown distortion coefficients')
+        if matrix[0, 0] <= 0 or matrix[1, 1] <= 0 or abs(np.linalg.det(matrix)) < 1e-12:
+            raise ValueError('Intrinsic camera matrix is singular or has invalid focal lengths')
+        status = data.get('status', '')
+        if status not in ('needs_review', 'fit_complete_requires_independent_validation'):
+            raise ValueError(f'Intrinsic profile status {status!r} is not a fitted calibration')
+        if data.get('warnings'):
+            # Warnings are shown to the operator, but fit output still records
+            # the exact selected file so its quality is reviewable.
+            warnings = list(map(str, data['warnings']))
+        else:
+            warnings = []
+        return cls(str(Path(path).expanduser().resolve()), identity, matrix.tolist(),
+                   distortion.tolist(), status, warnings)
+
+    def undistort_image(self, image):
+        image = np.asarray(image)
+        if image.ndim not in (2, 3) or image.shape[1::-1] != tuple(self.identity['image_size']):
+            raise ValueError('Image size changed since the selected intrinsic calibration')
+        matrix = np.asarray(self.camera_matrix, dtype=np.float64)
+        distortion = np.asarray(self.distortion, dtype=np.float64)
+        # Keep K as the output projection so rectified coordinates retain the
+        # same dimensions and the preview center remains the frame center.
+        return cv2.undistort(image, matrix, distortion, None, matrix)
 
 
 def chessboard_center(image, board_size):

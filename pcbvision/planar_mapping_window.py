@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from .planar_affine import PlanarSample, chessboard_center, fit_affine, pixel_offset_to_robot
+from .planar_affine import CameraIntrinsics, PlanarSample, chessboard_center, fit_affine, pixel_offset_to_robot
 from .robot_link_client import RobotStudioLink
 
 
@@ -130,14 +130,20 @@ class PlanarMappingWindow(QDialog):
         self.profile = None
         self.pending_capture_state = None
         self.latest_frame = None
+        self._last_raw_frame = None
         self.native_size = None
         self.collection_spec = None
         self.camera_metadata = None
+        self.intrinsics = None
         self.latest_robot_state = None
         self.board_cols = QSpinBox(); self.board_cols.setRange(3, 40); self.board_cols.setValue(11)
         self.board_rows = QSpinBox(); self.board_rows.setRange(3, 40); self.board_rows.setValue(8)
         self.square_mm = QDoubleSpinBox(); self.square_mm.setRange(.1, 100); self.square_mm.setDecimals(3); self.square_mm.setValue(1.5); self.square_mm.setSuffix(' mm')
         self.profile_name = QLineEdit('workpiece-camera')
+        self.intrinsics_button = QPushButton('Select matching intrinsics… / 选择相机内参…')
+        self.intrinsics_button.clicked.connect(self.choose_intrinsics)
+        self.intrinsics_label = QLabel('Intrinsics required: choose the fitted profile matching this camera and resolution.')
+        self.intrinsics_label.setWordWrap(True)
         self.capture = QPushButton('Capture stopped pose + native frame / 采集')
         self.delete = QPushButton('Delete selected view / 删除视图')
         self.fit_button = QPushButton('Fit affine map / 拟合映射')
@@ -168,6 +174,8 @@ class PlanarMappingWindow(QDialog):
         form.addRow('Inner corners (columns × rows) / 内角点', self._row(self.board_cols, QLabel('×'), self.board_rows))
         form.addRow('Chessboard square spacing / 棋盘格间距', self.square_mm)
         form.addRow('Profile name / 配置名', self.profile_name)
+        form.addRow(self.intrinsics_button)
+        form.addRow('Undistortion / 去畸变', self.intrinsics_label)
         controls = QGridLayout()
         for i, widget in enumerate((self.capture, self.delete, self.fit_button, self.save_button, self.load_button)):
             controls.addWidget(widget, i//2, i%2)
@@ -196,11 +204,11 @@ class PlanarMappingWindow(QDialog):
             state = self.link.state()
             self.latest_robot_state = state
             self.state_label.setText(self._state_summary(state))
-            self.capture.setEnabled(bool(state.get('capture_ready') and self.camera._is_open and not self.camera._busy))
+            self.capture.setEnabled(bool(self.intrinsics and state.get('capture_ready') and self.camera._is_open and not self.camera._busy))
             # Keep the action discoverable after calibration even when the
             # controller still needs an operator readiness step. verify_move
             # repeats all safety checks and reports the missing prerequisite.
-            can_calculate = bool(self.fit and self.target)
+            can_calculate = bool(self.intrinsics and self.fit and self.target)
             self.move_button.setEnabled(can_calculate)
             self.move_button.setToolTip('Click to calculate and review the correction. FR3 Studio must be motion-ready before a move is accepted.'
                                         if can_calculate and not state.get('motion_ready') else '')
@@ -208,10 +216,66 @@ class PlanarMappingWindow(QDialog):
             self.latest_robot_state = None
             self.state_label.setText(f'FR3 Studio link unavailable: {exc}')
             self.capture.setEnabled(False)
-            can_calculate = bool(self.fit and self.target)
+            can_calculate = bool(self.intrinsics and self.fit and self.target)
             self.move_button.setEnabled(can_calculate)
             self.move_button.setToolTip('Click to calculate the correction; robot movement requires a live, motion-ready FR3 Studio connection.'
                                         if can_calculate else '')
+
+    def _camera_identity(self):
+        return {
+            'backend': self.camera.camera_name.lower(),
+            'serial': (self.camera._opened_device or {}).get('sn', ''),
+            'native_size': list(self.camera._native_frame_size or ()),
+            'resolution_id': self.camera._active_resolution_id,
+            'reverse_x': self.camera.reverse_x.isChecked(),
+            'reverse_y': self.camera.reverse_y.isChecked(),
+        }
+
+    def choose_intrinsics(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Select fitted camera intrinsics / 选择已拟合的相机内参',
+            str(Path.home()/'.local/share/pickplace-workbench/camera-calibration'),
+            'Camera intrinsics (intrinsics.json camera-intrinsics.json);;JSON (*.json)')
+        if not path:
+            return
+        self.set_intrinsics(path)
+
+    def set_intrinsics(self, path):
+        try:
+            if not self.camera._is_open:
+                raise ValueError('Open the camera before selecting its intrinsic profile')
+            self.intrinsics = CameraIntrinsics.load(path, self._camera_identity())
+            warning = (' Review: ' + '; '.join(self.intrinsics.warnings)) if self.intrinsics.warnings else ''
+            self.intrinsics_label.setText(
+                f"Loaded: {self.intrinsics.path}\nStatus: {self.intrinsics.status}; "
+                f"K and Brown-5 D are applied to frames before detection, fitting, preview and verification.{warning}")
+            self.intrinsics_label.setToolTip(self.intrinsics_label.text())
+            # Samples calibrated in raw coordinates must not be mixed with
+            # undistorted coordinates. Require a new collection on change.
+            if self.samples:
+                self.samples.clear(); self.views.clear(); self.fit = None
+                self.fit_label.setText('Intrinsics changed; recapture at least 6 views using the selected undistortion.')
+            if self._last_raw_frame is not None:
+                self._live_frame(self._last_raw_frame)
+        except Exception as exc:
+            self.intrinsics = None
+            self.fit = None
+            self.intrinsics_label.setText(f'Intrinsics not loaded: {exc}')
+            self.refresh_robot_state()
+        self.refresh_robot_state()
+
+    def _prepare_frame(self, frame):
+        if self.intrinsics is None:
+            raise ValueError('Select a matching fitted intrinsic profile before capturing or fitting')
+        if self._camera_identity() != {
+                'backend': self.intrinsics.identity.get('backend', '').lower(),
+                'serial': self.intrinsics.identity.get('serial', ''),
+                'native_size': list(self.intrinsics.identity.get('image_size') or []),
+                'resolution_id': self.intrinsics.identity.get('resolution_id'),
+                'reverse_x': bool(self.intrinsics.identity.get('reverse_x')),
+                'reverse_y': bool(self.intrinsics.identity.get('reverse_y'))}:
+            raise ValueError('Camera identity, resolution or mirror mode differs from the selected intrinsic profile')
+        return self.intrinsics.undistort_image(frame)
 
     @staticmethod
     def _state_summary(state):
@@ -246,6 +310,9 @@ class PlanarMappingWindow(QDialog):
         }
 
     def capture_view(self):
+        if self.intrinsics is None:
+            QMessageBox.warning(self, 'Intrinsics required', 'Select the fitted intrinsic profile matching this camera, serial and resolution before collecting views.')
+            return
         self.refresh_robot_state()
         state = self.latest_robot_state or {}
         if not state.get('capture_ready'):
@@ -269,7 +336,12 @@ class PlanarMappingWindow(QDialog):
             QMessageBox.warning(self, 'Capture failed', str(exc))
 
     def _snapshot_ready(self, frame):
-        self.latest_frame = np.asarray(frame).copy()
+        self._last_raw_frame = np.asarray(frame).copy()
+        try:
+            self.latest_frame = self._prepare_frame(self._last_raw_frame)
+        except Exception as exc:
+            QMessageBox.warning(self, 'Undistortion failed', str(exc))
+            return
         self.native_size = (int(self.latest_frame.shape[1]), int(self.latest_frame.shape[0]))
         self.view.set_frame(self.latest_frame)
         if self.pending_capture_state is None:
@@ -308,7 +380,16 @@ class PlanarMappingWindow(QDialog):
     def _live_frame(self, frame):
         # Preview frames are owned by CameraWorker. Keep an owned copy so the
         # clicked target is interpreted in the exact current native image size.
-        self.latest_frame = np.asarray(frame).copy()
+        self._last_raw_frame = np.asarray(frame).copy()
+        if self.intrinsics is not None:
+            try:
+                self.latest_frame = self._prepare_frame(self._last_raw_frame)
+                self.native_size = (int(self.latest_frame.shape[1]), int(self.latest_frame.shape[0]))
+            except Exception as exc:
+                self.intrinsics_label.setText(f'Undistortion stopped: {exc}')
+                self.latest_frame = self._last_raw_frame.copy()
+        else:
+            self.latest_frame = self._last_raw_frame.copy()
         self.view.set_frame(self.latest_frame)
         self.view.fiducial = None
         self.view.corners = []
@@ -327,6 +408,8 @@ class PlanarMappingWindow(QDialog):
 
     def fit_mapping(self):
         try:
+            if self.intrinsics is None:
+                raise ValueError('Select a matching fitted intrinsic profile; affine fitting uses undistorted pixels')
             self.fit = fit_affine(self.samples)
             self.fit_label.setText('Image pixel → workpiece XY affine (RANSAC)\n'
                 + np.array2string(np.asarray(self.fit.matrix), precision=7, suppress_small=True)
@@ -347,6 +430,8 @@ class PlanarMappingWindow(QDialog):
 
     def verify_move(self):
         try:
+            if self.intrinsics is None:
+                raise ValueError('Select the matching intrinsic profile; verification uses undistorted preview coordinates')
             if not self.fit or self.target is None or self.latest_frame is None:
                 raise ValueError('Fit a calibration and click a target point in the live image first')
             width, height = self.native_size or (self.latest_frame.shape[1], self.latest_frame.shape[0])
@@ -391,9 +476,10 @@ class PlanarMappingWindow(QDialog):
                 row = asdict(sample)
                 row.update(plane_signature=sample.plane_signature, timestamp=sample.timestamp)
                 samples.append(row)
-            data = {'schema': 1, 'method': 'opencv-estimateAffine2D-ransac', 'board_inner_corners': [self.board_cols.value(), self.board_rows.value()],
+            data = {'schema': 2, 'method': 'opencv-estimateAffine2D-ransac-undistorted', 'board_inner_corners': [self.board_cols.value(), self.board_rows.value()],
                     'square_mm': self.square_mm.value(), 'plane_signature': self.samples[0].plane_signature,
                     'camera': self.camera_metadata,
+                    'intrinsics_path': self.intrinsics.path,
                     'fit': asdict(self.fit), 'samples': samples}
             temporary = path.with_suffix('.tmp'); temporary.write_text(json.dumps(data, indent=2)); temporary.replace(path)
             self.status.setText(f'Saved calibration profile: {path}')
@@ -404,7 +490,20 @@ class PlanarMappingWindow(QDialog):
         if not path: return
         try:
             data = json.loads(Path(path).read_text())
-            if data.get('schema') != 1 or data.get('method') != 'opencv-estimateAffine2D-ransac': raise ValueError('Unsupported planar calibration profile')
+            legacy_raw = data.get('schema') == 1 and data.get('method') == 'opencv-estimateAffine2D-ransac'
+            current_rectified = data.get('schema') == 2 and data.get('method') == 'opencv-estimateAffine2D-ransac-undistorted'
+            if not legacy_raw and not current_rectified:
+                raise ValueError('Unsupported planar calibration profile format')
+            if legacy_raw:
+                if self.intrinsics is None:
+                    raise ValueError('Select the matching intrinsic profile first. The saved raw sample images can then be undistorted and refit.')
+                selected_intrinsics = self.intrinsics.path
+            else:
+                selected_intrinsics = data['intrinsics_path']
+            self.intrinsics = CameraIntrinsics.load(selected_intrinsics, self._camera_identity())
+            warning = (' Review: ' + '; '.join(self.intrinsics.warnings)) if self.intrinsics.warnings else ''
+            self.intrinsics_label.setText(
+                f"Loaded: {self.intrinsics.path}\nStatus: {self.intrinsics.status}; undistortion active.{warning}")
             self.board_cols.setValue(int(data['board_inner_corners'][0])); self.board_rows.setValue(int(data['board_inner_corners'][1])); self.square_mm.setValue(float(data['square_mm']))
             self.profile_name.setText(Path(path).parent.name)
             self.camera_metadata = data.get('camera')
@@ -412,6 +511,24 @@ class PlanarMappingWindow(QDialog):
             self.samples = [PlanarSample(**{k: sample[k] for k in ('image','fiducial_px','robot_xy_mm','tcp_rpy_deg')}) for sample in data['samples']]
             for sample, saved in zip(self.samples, data['samples']):
                 sample.plane_signature = saved['plane_signature']; sample.timestamp = saved.get('timestamp')
+            if legacy_raw:
+                # Existing schema-1 views contain the original raw camera
+                # image. Reprocess those exact images with the selected K/D;
+                # their captured robot poses remain paired to those frames.
+                view_dir = Path(path).parent/'views'
+                view_dir.mkdir(parents=True, exist_ok=True)
+                for index, sample in enumerate(self.samples, 1):
+                    raw = cv2.imread(sample.image, cv2.IMREAD_UNCHANGED)
+                    if raw is None:
+                        raise ValueError(f'Saved raw view is missing: {sample.image}')
+                    rectified = self._prepare_frame(raw)
+                    center, _corners = chessboard_center(rectified, (self.board_cols.value(), self.board_rows.value()))
+                    rectified_path = view_dir/f'view-{index:03d}-undistorted.png'
+                    if not cv2.imwrite(str(rectified_path), rectified):
+                        raise RuntimeError(f'Could not save undistorted view: {rectified_path}')
+                    sample.image = str(rectified_path)
+                    sample.fiducial_px = center
+                self.status.setText('Legacy raw views were undistorted and their chessboard centers redetected; fitting the corrected mapping.')
             if self.samples:
                 first_image = cv2.imread(self.samples[0].image, cv2.IMREAD_UNCHANGED)
                 if first_image is None:

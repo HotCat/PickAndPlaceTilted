@@ -1,9 +1,12 @@
 """Regression checks for camera-pixel to calibrated-plane affine mapping."""
 import unittest
+import json
+import tempfile
+from pathlib import Path
 
 import numpy as np
 
-from pcbvision.planar_affine import PlanarSample, fit_affine, pixel_offset_to_robot
+from pcbvision.planar_affine import CameraIntrinsics, PlanarSample, fit_affine, pixel_offset_to_robot
 
 
 class PlanarAffineTests(unittest.TestCase):
@@ -41,6 +44,27 @@ class PlanarAffineTests(unittest.TestCase):
             fit_affine(samples)
         with self.assertRaisesRegex(ValueError, 'at least 6'):
             fit_affine(samples[:5])
+
+    def test_intrinsics_are_identity_checked_and_undistort_frame(self):
+        camera = {'backend': 'mindvision', 'serial': 'camera-123', 'native_size': [80, 60],
+                  'resolution_id': 0, 'reverse_x': False, 'reverse_y': False}
+        data = {'schema_version': 1, 'kind': 'camera_intrinsics', 'model': 'opencv_pinhole_brown5',
+                'identity': {'backend': 'mindvision', 'serial': 'camera-123', 'image_size': [80, 60],
+                             'resolution_id': 0, 'reverse_x': 0, 'reverse_y': 0},
+                'image_size': [80, 60], 'K': [[70., 0., 40.], [0., 70., 30.], [0., 0., 1.]],
+                'D': [-.1, .01, 0., 0., 0.], 'status': 'fit_complete_requires_independent_validation',
+                'warnings': []}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'intrinsics.json'
+            path.write_text(json.dumps(data))
+            calibration = CameraIntrinsics.load(path, camera)
+            frame = np.zeros((60, 80), np.uint8)
+            rectified = calibration.undistort_image(frame)
+            self.assertEqual(rectified.shape, frame.shape)
+            with self.assertRaisesRegex(ValueError, 'serial'):
+                CameraIntrinsics.load(path, {**camera, 'serial': 'other-camera'})
+            with self.assertRaisesRegex(ValueError, 'Image size changed'):
+                calibration.undistort_image(np.zeros((30, 40), np.uint8))
 
 
 if __name__ == '__main__':
