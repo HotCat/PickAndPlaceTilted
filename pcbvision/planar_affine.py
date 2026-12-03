@@ -22,6 +22,9 @@ class PlanarSample:
     fiducial_px: list[float]
     robot_xy_mm: list[float]
     tcp_rpy_deg: list[float]
+    robot_z_mm: float = 0.0
+    plane_yaw_deg: float = 0.0
+    capture_kind: str = 'xy'
 
 
 @dataclass
@@ -33,6 +36,67 @@ class AffineFit:
     max_mm: float
     pixel_span: list[float]
     robot_span_mm: list[float]
+
+
+@dataclass
+class Planar12Fit:
+    translation: AffineFit
+    rotation_center_px: list[float]
+    rotation_orbit_basis_px: list[list[float]]
+    reference_yaw_deg: float
+    calibration_z_mm: float
+    yaw_samples_deg: list[float]
+
+
+def fit_12_point(samples):
+    """Fit nine XY translations plus three yaw poses at one TCP pivot.
+
+    The first nine samples identify the image-to-workpiece XY Jacobian at the
+    reference yaw. The final three hold TCP XY/Z fixed while yaw changes; their
+    detected fiducial pixels follow an ellipse parameterized by robot yaw. Its
+    image-space center is the projection of the TCP yaw axis.
+    """
+    if len(samples) != 12:
+        raise ValueError(f'12 captures are required (9 XY + 3 yaw); found {len(samples)}')
+    xy, yaw = samples[:9], samples[9:]
+    if any(s.capture_kind != 'xy' for s in xy) or any(s.capture_kind != 'yaw' for s in yaw):
+        raise ValueError('Capture nine XY translation poses first, followed by three yaw poses')
+    z_values = np.asarray([s.robot_z_mm for s in samples], dtype=float)
+    if not np.isfinite(z_values).all() or float(np.ptp(z_values)) > .5:
+        raise ValueError('All 12 calibration poses must stay within 0.5 mm of one workpiece Z')
+    ref_yaw = float(xy[0].plane_yaw_deg)
+    if any(abs((float(s.plane_yaw_deg)-ref_yaw+180.) % 360.-180.) > .5 for s in xy):
+        raise ValueError('The nine XY translation poses must keep the same workpiece yaw within 0.5°')
+    if np.ptp(np.asarray([s.robot_z_mm for s in xy], dtype=float)) > .5:
+        raise ValueError('The nine XY translation poses must keep workpiece Z fixed within 0.5 mm')
+    pivot = np.asarray(xy[0].robot_xy_mm, dtype=float)
+    yaw_xy = np.asarray([s.robot_xy_mm for s in yaw], dtype=float)
+    if yaw_xy.shape != (3, 2) or not np.isfinite(yaw_xy).all() or np.max(np.linalg.norm(yaw_xy-pivot, axis=1)) > .5:
+        raise ValueError('For the three yaw captures, keep TCP workpiece X/Y fixed within 0.5 mm')
+    if np.max(np.abs(np.asarray([s.robot_z_mm for s in yaw])-xy[0].robot_z_mm)) > .5:
+        raise ValueError('For the three yaw captures, keep the calibrated workpiece Z fixed within 0.5 mm')
+    translation = fit_affine(xy)
+    yaw_deg = np.asarray([s.plane_yaw_deg for s in yaw], dtype=float)
+    deltas = np.radians((yaw_deg-ref_yaw+180.) % 360.-180.)
+    design = np.column_stack([np.ones(3), np.cos(deltas), np.sin(deltas)])
+    singular = np.linalg.svd(design, compute_uv=False)
+    if singular[-1] < .04 or singular[0]/singular[-1] > 60:
+        raise ValueError('The three yaw captures are too close together; spread them across at least 30° around the TCP pivot')
+    if max(deltas)-min(deltas) < math.radians(25):
+        raise ValueError('The three yaw captures must span at least 25°; aim for about −15°, 0°, +15° or wider')
+    pixels = np.asarray([s.fiducial_px for s in yaw], dtype=float)
+    if pixels.shape != (3, 2) or not np.isfinite(pixels).all():
+        raise ValueError('Yaw capture pixel coordinates are invalid')
+    coefficients, *_ = np.linalg.lstsq(design, pixels, rcond=None)
+    predicted = design @ coefficients
+    residual = np.linalg.norm(predicted-pixels, axis=1)
+    if not np.isfinite(coefficients).all() or max(residual) > 3.0:
+        raise ValueError('Yaw-axis image-center fit residual exceeds 3 px; check board fixation and repeat the yaw captures')
+    orbit_basis = coefficients[1:3].T
+    if abs(float(np.linalg.det(orbit_basis))) < 1e-3:
+        raise ValueError('Yaw captures do not provide enough image-plane rotation to locate the TCP yaw axis')
+    return Planar12Fit(translation, coefficients[0].tolist(), orbit_basis.tolist(),
+                       ref_yaw, float(np.mean(z_values)), yaw_deg.tolist())
 
 
 @dataclass
@@ -184,3 +248,46 @@ def pixel_offset_to_robot(matrix, pixel_from, pixel_to):
             not np.isfinite(matrix).all() or not np.isfinite(start).all() or not np.isfinite(end).all():
         raise ValueError('Invalid affine matrix or pixel coordinates')
     return (matrix[:, :2] @ (end - start)).tolist()
+
+
+def pixel_offset_to_robot_at_yaw(matrix, pixel_from, pixel_to, yaw_delta_deg):
+    """Apply the calibrated image-to-plane Jacobian at the current TCP yaw."""
+    delta = math.radians(float(yaw_delta_deg))
+    if not math.isfinite(delta):
+        raise ValueError('Yaw delta must be finite')
+    base_delta = np.asarray(pixel_offset_to_robot(matrix, pixel_from, pixel_to), dtype=float)
+    cosine, sine = math.cos(delta), math.sin(delta)
+    return (np.array([[cosine, -sine], [sine, cosine]]) @ base_delta).tolist()
+
+
+def plane_yaw_from_pose(tcp_rpy_deg, plane_basis):
+    """Extract TCP heading around the calibrated plane normal, in degrees."""
+    x, y, z = np.radians(np.asarray(tcp_rpy_deg, dtype=float))
+    if not np.isfinite([x, y, z]).all():
+        raise ValueError('TCP orientation is invalid')
+    cx, cy, cz = np.cos([x, y, z]); sx, sy, sz = np.sin([x, y, z])
+    tcp_rotation = np.array([[cz*cy, cz*sy*sx-sz*cx, cz*sy*cx+sz*sx],
+                             [sz*cy, sz*sy*sx+cz*cx, sz*sy*cx-cz*sx],
+                             [-sy, cy*sx, cy*cx]])
+    basis = np.asarray(plane_basis, dtype=float)
+    if basis.shape != (3, 3) or not np.isfinite(basis).all():
+        raise ValueError('Selected workpiece plane basis is invalid')
+    relative = basis.T @ tcp_rotation
+    if abs(float(np.dot(relative[:, 2], [0., 0., 1.]))) < 0.98:
+        raise ValueError('TCP +Z is not aligned with the selected workpiece plane normal')
+    return math.degrees(math.atan2(relative[1, 0], relative[0, 0]))
+
+
+def yaw_to_center_image(current_pixel, image_center_pixel, rotation_center_px, orbit_basis_px):
+    """Estimate the robot plane-yaw delta that rotates a point to image center."""
+    current = np.asarray(current_pixel, dtype=float)-np.asarray(rotation_center_px, dtype=float)
+    target = np.asarray(image_center_pixel, dtype=float)-np.asarray(rotation_center_px, dtype=float)
+    basis = np.asarray(orbit_basis_px, dtype=float)
+    if current.shape != (2,) or target.shape != (2,) or basis.shape != (2, 2) or \
+            not np.isfinite(current).all() or not np.isfinite(target).all() or not np.isfinite(basis).all():
+        raise ValueError('Invalid pixel or yaw-axis calibration values')
+    if abs(float(np.linalg.det(basis))) < 1e-6 or np.linalg.norm(current) < 2 or np.linalg.norm(target) < 2:
+        raise ValueError('Selected pixel is too close to the calibrated yaw-axis center')
+    current_phase = math.atan2(*np.linalg.solve(basis, current)[::-1])
+    target_phase = math.atan2(*np.linalg.solve(basis, target)[::-1])
+    return math.degrees((target_phase-current_phase+math.pi) % (2*math.pi)-math.pi)

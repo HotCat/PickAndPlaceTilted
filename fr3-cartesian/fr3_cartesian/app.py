@@ -1270,6 +1270,7 @@ class MainWindow(QMainWindow):
             controller_stopped=bool(fresh and state.get('stopped') and state.get('program_stopped')),
             cartesian_enabled=bool(self.arm.isChecked()),
             axes_verified=bool(self.axes_verified.isChecked()),
+            rotation_travel_limit_deg=float(self.base_rotation_limit.value()) if hasattr(self, 'base_rotation_limit') else 0.,
             camera_unfocused_motion=bool(self.camera_unfocused_motion.isChecked()),
             camera_focus_authorized=camera_focus_authorized,
             linear_travel_limit_mm=float(self.base_linear_limit.value()) if hasattr(self, 'base_linear_limit') else 0.)
@@ -1283,18 +1284,41 @@ class MainWindow(QMainWindow):
                 raise ValueError('FR3 Studio is not motion-ready: connect the real robot, verify TCP/base workpiece, align and verify the selected plane, then enable Cartesian motion')
             if request.get('plane_signature') != snapshot['plane_signature']:
                 raise ValueError('Selected workpiece plane changed since camera calibration; recalibrate or select the matching plane')
-            dx, dy = float(request['dx_mm']), float(request['dy_mm'])
-            if not all(map(math.isfinite, (dx, dy))):
+            dx, dy, dz = (float(request.get(key, 0.)) for key in ('dx_mm', 'dy_mm', 'dz_mm'))
+            if not all(map(math.isfinite, (dx, dy, dz))):
                 raise ValueError('Relative move must be finite')
-            distance = (dx*dx+dy*dy)**.5
+            distance = (dx*dx+dy*dy+dz*dz)**.5
+            yaw_delta = float(request.get('yaw_delta_deg', 0.))
+            if not math.isfinite(yaw_delta):
+                raise ValueError('Camera yaw correction must be finite')
             # Camera verification is intentionally a small commissioning jog,
             # even when the shared manual-jog limit is configured higher.
             cap = min(self.base_linear_limit.value(), 10.)
-            if distance < .05 or distance > cap:
+            if abs(yaw_delta) <= 1e-4 and (distance < .05 or distance > cap):
                 raise ValueError(f'Camera correction {distance:.2f} mm is outside the per-move limit (0.05–{cap:.1f} mm)')
+            if abs(yaw_delta) > 1e-4 and distance > .01:
+                raise ValueError('A camera yaw-only request cannot also contain a linear translation')
             plane = self.current_plane()
             current = snapshot['plane_xyz']
-            plane_target = [current[0]+dx, current[1]+dy, current[2]]
+            expected_z = request.get('expected_z_mm')
+            if expected_z is not None:
+                expected_z, z_tolerance = float(expected_z), float(request.get('z_tolerance_mm', .5))
+                if not math.isfinite(expected_z) or not math.isfinite(z_tolerance) or not .1 <= z_tolerance <= 5.:
+                    raise ValueError('Invalid workpiece Z interlock parameters')
+                if abs(current[2]-expected_z) > z_tolerance:
+                    raise ValueError(f'Current workpiece Z {current[2]:.2f} mm differs from requested calibration Z {expected_z:.2f} mm (tolerance {z_tolerance:.2f} mm)')
+            yaw_limit = min(10., float(self.base_rotation_limit.value()))
+            if abs(yaw_delta) > yaw_limit:
+                raise ValueError(f'Camera yaw correction must stay within the configured ±{yaw_limit:.1f}° rotation limit')
+            if abs(yaw_delta) > 1e-4:
+                orientation = rotate_about_axis(snapshot['tcp_rpy'], plane.basis[2], yaw_delta)
+                move_target = current if self.motion_frame.currentIndex() == 0 else plane.to_base(current)
+                if not self.send_move(move_target, jog=False, orientation=orientation, rotation_step=abs(yaw_delta)):
+                    raise ValueError('FR3 Studio did not accept the bounded yaw correction')
+                future.set_result(dict(accepted=True, message='Bounded camera yaw move accepted by FR3 Studio',
+                                       target_plane_xyz=current, yaw_delta_deg=yaw_delta))
+                return
+            plane_target = [current[0]+dx, current[1]+dy, current[2]+dz]
             target = plane.to_base(plane_target) if self.motion_frame.currentIndex() == 1 else plane_target
             if not self.send_move(target, jog=False):
                 raise ValueError('FR3 Studio did not accept the move; check that no other command is running')

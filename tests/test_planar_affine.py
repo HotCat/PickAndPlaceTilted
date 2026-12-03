@@ -6,7 +6,9 @@ from pathlib import Path
 
 import numpy as np
 
-from pcbvision.planar_affine import CameraIntrinsics, PlanarSample, fit_affine, pixel_offset_to_robot
+from pcbvision.planar_affine import (CameraIntrinsics, PlanarSample, fit_12_point,
+                                     fit_affine, pixel_offset_to_robot,
+                                     pixel_offset_to_robot_at_yaw, yaw_to_center_image)
 
 
 class PlanarAffineTests(unittest.TestCase):
@@ -65,6 +67,39 @@ class PlanarAffineTests(unittest.TestCase):
                 CameraIntrinsics.load(path, {**camera, 'serial': 'other-camera'})
             with self.assertRaisesRegex(ValueError, 'Image size changed'):
                 calibration.undistort_image(np.zeros((30, 40), np.uint8))
+
+    def test_twelve_pose_fit_uses_nine_xy_and_three_yaw_views(self):
+        jacobian = np.array([[.1, .015], [-.02, .12]])
+        pixel_to_robot = np.column_stack([jacobian, [4., -3.]])
+        pixels = np.array([[100, 100], [900, 100], [100, 700], [900, 700],
+                           [300, 250], [700, 250], [300, 550], [700, 550], [500, 400]], float)
+        xy = (jacobian @ pixels.T).T + pixel_to_robot[:, 2]
+        samples = [PlanarSample('', p.tolist(), r.tolist(), [0, 0, 10], 50., 10., 'xy')
+                   for p, r in zip(pixels, xy)]
+        center = np.array([500., 400.])
+        orbit = np.array([[120., 10.], [-8., 90.]])
+        for yaw in (-20., 10., 40.):
+            angle = np.radians(yaw-10.)
+            point = center+orbit@np.array([np.cos(angle), np.sin(angle)])
+            samples.append(PlanarSample('', point.tolist(), xy[0].tolist(), [0, 0, yaw], 50., yaw, 'yaw'))
+        fit = fit_12_point(samples)
+        np.testing.assert_allclose(fit.translation.matrix, pixel_to_robot, atol=1e-5)
+        np.testing.assert_allclose(fit.rotation_center_px, center, atol=1e-5)
+        np.testing.assert_allclose(fit.rotation_orbit_basis_px, orbit, atol=1e-5)
+        self.assertAlmostEqual(fit.calibration_z_mm, 50.)
+        delta = pixel_offset_to_robot_at_yaw(fit.translation.matrix, [400, 300], [500, 400], 30.)
+        np.testing.assert_allclose(delta, np.array([[np.cos(np.pi/6), -np.sin(np.pi/6)],
+                                                     [np.sin(np.pi/6), np.cos(np.pi/6)]]) @ jacobian @ [100, 100])
+        yaw_move = yaw_to_center_image(center+orbit@np.array([1., 0.]),
+                                       center+orbit@np.array([0., 1.]), center.tolist(), orbit.tolist())
+        self.assertAlmostEqual(yaw_move, 90., places=5)
+
+    def test_twelve_pose_fit_rejects_workpiece_z_drift(self):
+        samples = [PlanarSample('', [i*100., (i % 3)*100.], [i*3., (i % 3)*4.],
+                                [0, 0, 0], 20. + (1. if i == 11 else 0.), 0.,
+                                'xy' if i < 9 else 'yaw') for i in range(12)]
+        with self.assertRaisesRegex(ValueError, 'workpiece Z'):
+            fit_12_point(samples)
 
 
 if __name__ == '__main__':

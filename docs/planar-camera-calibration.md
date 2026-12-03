@@ -1,97 +1,99 @@
-# Planar camera-to-workpiece calibration / 相机平面标定
+# 12-pose camera-to-workpiece calibration / 12 点相机标定
 
-The camera preview can fit a robust 2-D affine mapping from native image pixels
-to XY coordinates in a calibrated FR3 workpiece plane. Open **Planar XY
-calibration / 平面 XY 标定…** from the camera preview. FR3 Studio must be running
-locally; it remains the only process that can issue robot commands.
+The camera preview fits a planar mapping for **X/Y translation and yaw**. It is
+not a general 3-D hand-eye solve. FR3 Studio remains the only process allowed
+to command the robot.
 
-## Collection
+## Before collecting
 
 1. Connect the real FR3 in FR3 Studio. Apply and verify the TCP, select the
-   intended calibrated workpiece plane, lock the camera/TCP orientation, and
-   enable Cartesian motion after checking the axes and travel limits.
-   Before switching focus to the camera preview, also check **Allow reviewed
-   camera verification moves while this window is unfocused** in XYZ controls.
-   Without this explicit per-session permission, FR3 Studio disarms Cartesian
-   motion when it loses focus and the preview cannot request a robot move.
-2. Place the fixed fiducial chessboard on that plane. Keep its pose fixed and
-   keep camera focus, lens, image mode, exposure/resolution and TCP orientation
-   unchanged for the entire calibration.
-3. Set the editable **inner-corner columns × rows** (default **11 × 8**) and
-   square spacing (default **1.5 mm**). The square spacing is recorded as board
-   metadata; the affine fit uses the known chessboard center and robot poses.
-4. Click **Select matching intrinsics** and choose the fitted
-   `intrinsics.json` for this camera. The tool checks backend, serial, native
-   image size, resolution preset and mirror state. It applies the saved OpenCV
-   pinhole/Brown-5 K/D model to live preview and captured frames before
-   chessboard detection. The affine map, click coordinates and image center all
-   use that same undistorted pixel space. Changing camera mode or intrinsics
-   clears the collected views; capture a fresh set.
-5. Move the stopped robot to at least six well-spread XY positions. At every
-   position keep the TCP orientation fixed and click **Capture stopped pose +
-   native frame**. Every image must contain the full selected chessboard. The
-   UI pairs its geometric center with the current TCP XY in the selected plane.
-   Views are saved under
-   `~/.local/share/pickplace-workbench/camera-calibration/planar-affine/<profile>/views/`.
-6. Click **Fit affine map**. The RANSAC fit needs six inliers and useful spread
-   in both image and plane X/Y. Inspect the matrix, inlier count and residuals;
-   delete bad views and collect better spread if needed. Save the profile to
-   JSON. Keep the JSON and its `views/` directory together when moving it.
+   intended calibrated workpiece plane, align and lock the TCP +Z normal, and
+   verify plane directions and travel bounds.
+2. In XYZ controls, check **Allow reviewed camera verification moves while this
+   window is unfocused**, enable Cartesian motion, then return to camera preview.
+3. Select **Select matching intrinsics** and choose the fitted `intrinsics.json`
+   for the open camera. Backend, serial, native image size, resolution preset
+   and mirror state must match. Captures and preview clicks use undistorted
+   pixels from this point onward.
+4. Fix the fiducial chessboard on the workpiece plane. Do not move the board,
+   change camera mode/focus, or change the selected plane during calibration.
+   Use editable inner-corner dimensions (default 11×8) and square spacing
+   (default 1.5 mm).
 
-## Verification
+## Capture exactly 12 views
 
-Click a target in the live preview. The click is converted from the scaled
-preview to the native calibration-image pixel coordinate. The proposed planar
-delta moves that pixel toward the image center. Review the direction and size,
-then explicitly confirm the move. FR3 Studio verifies the selected plane
-signature, real-robot connection, fresh safe stopped/manual state, applied TCP,
-locked orientation, verified axes and Cartesian enable state. The correction
-must be within the operator-selected cap and is hard-limited to 10 mm per move.
-The camera preview never connects to the robot controller directly.
+**Nine XY translation views:** capture a spread of nine stopped TCP positions
+across X/Y. Keep TCP workpiece Z and yaw fixed for all nine. The detector pairs
+the chessboard center pixel with the current TCP workpiece XY.
 
-FR3 Studio and the preview communicate over a loopback-only HTTP bridge using a
-per-run token. FR3 Studio publishes a private session descriptor under
-`~/.local/share/pickplace-workbench/`; it removes the descriptor when it closes.
+**Three yaw-axis views:** return TCP X/Y/Z to the first XY capture. Keep TCP +Z
+aligned with the plane normal and keep TCP position fixed. Rotate only about
+workpiece +Z; spread the three yaw values across at least 25° (about −20°, 0°,
++20° or wider). These views estimate the image location of the TCP yaw axis and
+its pixel orbit basis.
 
-## Scope and limitations
+The application checks stage order and rejects changed plane, camera mode,
+orientation, TCP pivot or calibration height during capture. Delete an XY view
+to invalidate the yaw captures and collect the three yaw views again. Click
+**Fit 12-pose calibration** only after all 12 views are present. Review the XY
+fit residual, yaw-axis center and saved workpiece Z, then save the profile.
+Saved profiles use schema 3; older planar affine profiles are deliberately not
+migrated. Recapture the requested 12 views.
 
-This is a planar affine pixel-to-robot mapping, not a general 3-D hand-eye
-calibration and not a replacement for TCP or workpiece-plane calibration. It
-assumes a fixed board, fixed camera/TCP orientation, one selected workpiece
-plane, unchanged camera mode/focus, and a locally planar area. The selected
-intrinsic profile corrects lens distortion for its calibrated camera mode;
-incorrect or stale intrinsics can still bias the mapping. Perspective, changing
-height or tilt, and camera movement can invalidate the mapping. Use it for rough
-aiming and small verification corrections; retain
-independent physical travel limits and inspect the actual robot motion.
+## Vision guidance and Z interlock
+
+The live panel shows current workpiece Z beside the saved calibration Z. A
+vision-guided XY or yaw move is refused when their difference exceeds the
+editable Z tolerance (default 0.5 mm). The check is repeated by FR3 Studio when
+it receives the move, so stale preview state cannot bypass the Z interlock.
+
+**Restore workpiece Z** proposes a separate, explicitly confirmed vertical
+move to the saved calibration height. It preserves workpiece XY and the locked
+orientation, is capped by the operator move cap and shared Studio linear limit
+(and never exceeds 10 mm per request), and still uses FR3 Studio's normal
+controller readiness and plane-bound checks. For a larger correction, jog
+manually in small safe steps, then use the restore control for the remainder.
+
+Select a target pixel in the undistorted live preview. **Move selected pixel to
+image center** uses the nine-point XY mapping rotated by the current workpiece
+yaw. **Rotate selected point to image center** uses the three-point yaw-axis
+fit and commands a bounded workpiece +Z rotation at fixed TCP position. Both
+require explicit confirmation, matching plane/camera profiles, motion-ready
+Studio state, and calibration-Z agreement. Position corrections are capped by
+the move cap and 10 mm; yaw corrections are capped by the configured rotation
+limit and 10°.
+
+Samples and fit metadata live under
+`~/.local/share/pickplace-workbench/camera-calibration/planar-affine/<profile>/`.
 
 ## 中文说明
 
-相机预览中的 **Planar XY calibration / 平面 XY 标定…** 使用 OpenCV RANSAC 拟合
-图像原生像素到 FR3 已标定工件平面 XY 的二维仿射映射。FR3 Studio 必须在本机运行，
-且只有 FR3 Studio 能发送机器人运动指令。
+相机预览使用 **12 个机器人位姿**标定工件平面中的 X/Y 平移和偏航角。该方法不是
+通用三维手眼标定。机器人指令仍只能由 FR3 Studio 发送。
 
-连接真实机器人，应用并验证 TCP，选择正确的工件平面，锁定相机/TCP 姿态，并检查
-轴向和行程后启用笛卡尔运动。切换到相机预览前，还需在 XYZ 控制中勾选
-**Allow reviewed camera verification moves while this window is unfocused**。如果未明确启用，
-FR3 Studio 会在窗口失去焦点时禁用笛卡尔运动，相机预览也就不能请求机器人移动。
-点击 **Select matching intrinsics**，选择与相机后端、序列号、原始分辨率、分辨率预设和
-镜像状态匹配的 `intrinsics.json`。程序会在实时预览和采集图像上应用保存的 OpenCV
-针孔/Brown-5 K/D 模型，然后检测棋盘。仿射映射、点击坐标和图像中心都使用同一套
-去畸变像素坐标。更改相机模式或内参后会清空已采集视图，需要重新采集。
-棋盘固定在工件平面上；整个采集过程中保持棋盘不动、
-TCP 姿态不变，并保持相机焦距、镜头、分辨率和成像模式不变。内角点数量可编辑，
-默认 **11×8**，格距默认 **1.5 mm**。机器人停止后，在 XY 平面内移动到至少六个
-分布较广的位置，每个位置采集一张包含完整棋盘的原始分辨率图像。程序将检测到的
-棋盘格中心像素与当前 TCP 在工件平面中的 XY 坐标配对。点击 **Fit affine map** 拟合，
-检查矩阵、内点数和残差后保存配置。图像保存在
-`~/.local/share/pickplace-workbench/camera-calibration/planar-affine/<配置名>/views/`。
+开始前，连接真实 FR3，应用并验证 TCP，选择工件平面，将 TCP +Z 对齐并锁定到平面
+法线，检查轴向和行程。在 XYZ 控制中勾选 **Allow reviewed camera verification moves
+while this window is unfocused**，启用笛卡尔运动后再切回相机预览。然后选择与当前相机
+后端、序列号、原始分辨率、分辨率预设和镜像状态匹配的 `intrinsics.json`。之后预览和
+采集都会使用去畸变像素。棋盘必须固定在工件平面上；默认内角点为 11×8，方格间距
+1.5 mm，均可编辑。
 
-验证时在实时预览中点击目标像素。程序会将预览缩放坐标换算为标定图像原生像素，
-计算让该像素移向图像中心所需的平面 XY 小位移，并要求用户明确确认。FR3 Studio 会
-检查机器人连接、状态新鲜度、TCP、姿态、工件平面、轴向确认及笛卡尔运动许可。每次
-验证移动的硬上限为 10 mm。相机预览本身不会直接连接控制器。
+先采集 **9 个 XY 平移点**：在 X/Y 范围内选择分布较广的九个静止 TCP 位置，期间保持
+工件 Z 和 TCP 偏航角不变。再采集 **3 个偏航轴点**：回到第一个 XY 点，并保持 TCP
+X/Y/Z 不变，只绕工件 +Z 旋转至少 25° 的总范围（建议约 −20°、0°、+20° 或更大）。
+这三点用于估计 TCP 偏航旋转轴在图像中的中心及像素轨迹基向量。程序会检查采集顺序、
+平面、相机模式、姿态、旋转中心位置和标定高度。删除任意 XY 点后，原三点偏航数据会
+一并删除，需要重新采集。完整采集 12 点后拟合并检查残差、旋转轴中心及保存的工件 Z。
+旧版仿射配置不迁移，请按新流程重新采集。
 
-该功能是二维局部平面映射，并非通用三维手眼标定，也不能替代 TCP 或工件平面标定。
-它要求棋盘固定、相机/TCP 姿态固定、使用同一工件平面且相机模式和焦距不变；透视、
-错误或过期的内参、高度或倾角变化都可能导致映射失效。仅用于粗略瞄准和小范围验证移动。
+实时窗口会显示当前工件 Z 和标定时保存的 Z。两者差值超过可调容差（默认 0.5 mm）时，
+所有视觉引导的 XY 或偏航移动都会拒绝执行；FR3 Studio 接收指令时还会再次检查 Z。
+**Restore workpiece Z** 会单独提出恢复至保存高度的垂直移动，需明确确认；它保持工件
+XY 和锁定姿态，受应用移动上限和 Studio 直线行程共同限制，每条指令最多 10 mm。更大
+差值请先手动分段点动，再执行剩余的小范围恢复。
+
+在去畸变实时图像中选择目标像素后，可使用 **Move selected pixel to image center**，
+它会根据当前工件偏航角应用九点 XY 映射；也可使用 **Rotate selected point to image
+center**，按三点偏航轴标定结果在 TCP 位置不变时绕工件 +Z 旋转。两种操作都要求明确
+确认、匹配的相机和平面、Studio 运动就绪且当前 Z 与标定 Z 一致。平移最多 10 mm，偏航
+最多为 Studio 设定的旋转行程且不超过 10°。

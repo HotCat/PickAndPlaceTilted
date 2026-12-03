@@ -10,9 +10,11 @@ views, fit K/distortion, inspect pixel errors and export profiles. See the
 [intrinsic calibration guide / 内参标定说明](camera-intrinsics.md) for the verified
 11 × 8 inner-corner, 3 mm board and the collection workflow.
 
-Use **Planar XY calibration / 平面 XY 标定…** to fit a camera-pixel to FR3
-workpiece-plane mapping from at least six stopped robot poses. The default board
-size is editable **11 × 8 inner corners**, with **1.5 mm** square spacing. It
+Use **Planar XY calibration / 平面 XY 标定…** to fit an undistorted camera-pixel
+to FR3 workpiece-plane X/Y/yaw mapping from **9 translation + 3 yaw stopped robot
+poses**. The default board size is editable **11 × 8 inner corners**, with
+**1.5 mm** square spacing. It saves the calibration workpiece Z, checks live Z
+before vision moves, and provides a bounded restore-Z action. It
 requires selecting the fitted `intrinsics.json` matching the open camera mode;
 the tool undistorts live and captured frames before detection, fitting and
 verification. It uses FR3 Studio's loopback-only, tokenized link for robot state

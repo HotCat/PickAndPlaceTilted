@@ -37,10 +37,13 @@ class RobotStudioLink:
             raise RuntimeError('FR3 Studio link changed; reconnect to the current session')
         return state
 
-    def move_relative(self, state, dx_mm, dy_mm):
+    def move_relative(self, state, dx_mm, dy_mm, dz_mm=0., *, expected_z_mm=None,
+                      z_tolerance_mm=.5, yaw_delta_deg=0.):
         descriptor = self.descriptor()
         request_data = json.dumps(dict(token=descriptor['token'],
-            plane_signature=state['plane_signature'], dx_mm=float(dx_mm), dy_mm=float(dy_mm))).encode()
+            plane_signature=state['plane_signature'], dx_mm=float(dx_mm), dy_mm=float(dy_mm),
+            dz_mm=float(dz_mm), expected_z_mm=(None if expected_z_mm is None else float(expected_z_mm)),
+            z_tolerance_mm=float(z_tolerance_mm), yaw_delta_deg=float(yaw_delta_deg))).encode()
         request = urllib.request.Request(
             f"http://127.0.0.1:{int(descriptor['port'])}/v1/relative-move",
             data=request_data, headers={'Content-Type': 'application/json'}, method='POST')

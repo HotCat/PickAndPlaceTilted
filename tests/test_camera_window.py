@@ -408,7 +408,8 @@ class CameraWindowTests(unittest.TestCase):
             self.assertEqual(dialog.board_cols.value(), 11)
             self.assertEqual(dialog.board_rows.value(), 8)
             self.assertAlmostEqual(dialog.square_mm.value(), 1.5)
-            self.assertFalse(dialog.capture.isEnabled())
+            self.assertFalse(dialog.capture_xy.isEnabled())
+            self.assertFalse(dialog.capture_yaw.isEnabled())
             self.assertFalse(dialog.move_button.isEnabled())
             # A solved mapping and selected target expose the action even when
             # Studio is unavailable; the click handler must reject safely.
