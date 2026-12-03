@@ -2,10 +2,13 @@ import argparse
 from collections import deque
 from dataclasses import asdict
 from pathlib import Path
+import hashlib
+import json
+import math
 import sys
 import time
 
-from PySide6.QtCore import Qt, QTimer, QEvent, QSettings, QSignalBlocker, QTranslator, QLibraryInfo
+from PySide6.QtCore import Qt, QTimer, QEvent, QSettings, QSignalBlocker, QTranslator, QLibraryInfo, Slot
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
@@ -22,6 +25,7 @@ from .i18n import LANGUAGES, translate
 from .messages import Message, OperatorValueError, error_message
 from .persistence import read_calibration, write_calibration
 from .tasks import build_trajectory, validate_array, validate_poses, validate_routes, validate_trajectory, trajectory_name
+from .robot_link import RobotLinkServer
 
 # Resolve beside this package, not the process working directory: the camera
 # workbenches in the parent repository have their own calibration and SDK files.
@@ -104,6 +108,7 @@ class MainWindow(QMainWindow):
         self.task_routes = {}  # (array row, column) -> editable outbound base TCP poses
         self.task_route_key = None  # owner of the waypoint table currently displayed
         self.vision_calibration = None
+        self.robot_link = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -196,10 +201,13 @@ class MainWindow(QMainWindow):
                  else 'Real FR3 selected. No robot connection is opened at startup.')
         self.setup_autosave()
         self.restore_startup_calibration()
+        self.robot_link = RobotLinkServer(self)
+        self.robot_link.move_requested.connect(self.camera_link_move_requested)
         self.restoring_calibration = False
         if self.session_dirty:
             self.autosave()
         QApplication.instance().installEventFilter(self)
+        self.log('Local camera link ready on 127.0.0.1:{port}', port=self.robot_link.port)
 
     def tr(self, text, **values):
         return translate(self.language, text, **values)
@@ -1226,6 +1234,67 @@ class MainWindow(QMainWindow):
     def backend_name(self):
         return 'simulation' if self.client.simulation else 'robot'
 
+    def robot_link_snapshot(self):
+        """Publish only a fresh, finite description of the selected plane and TCP."""
+        state = self.state
+        fresh = state is not None and time.monotonic()-self.state_time < .8
+        plane = self.current_plane() if hasattr(self, 'plane_combo') else None
+        plane_data = asdict(plane) if plane is not None else None
+        signature = None
+        plane_xyz = None
+        if plane_data is not None and plane.reference == 'robot_base':
+            canonical = json.dumps(plane_data, sort_keys=True, separators=(',', ':'))
+            signature = hashlib.sha256(canonical.encode()).hexdigest()
+            if fresh:
+                plane_xyz = plane.from_base(state['tcp'][:3])
+        real = self.connected and not self.client.simulation
+        safe = bool(fresh and state.get('safe') and not any(state.get('errors', [])))
+        controller_ready = bool(real and fresh and safe and state.get('enabled') and
+            state.get('stopped') and state.get('program_stopped') and state.get('mode') == 1 and
+            state.get('user') == 0 and self.tool_applied and self.orientation is not None and
+            plane is not None and plane.reference == 'robot_base' and not self.client.busy)
+        return dict(protocol=1, available=controller_ready, capture_ready=controller_ready,
+            motion_ready=bool(controller_ready and self.arm.isChecked() and self.axes_verified.isChecked()),
+            real_robot=real, fresh=fresh, safe=safe,
+            tcp=list(state['tcp']) if fresh else None, plane_xyz=plane_xyz,
+            tcp_rpy=list(state['tcp'][3:]) if fresh else None,
+            plane=plane_data, plane_signature=signature,
+            plane_name=plane.name if plane is not None else None,
+            tool_verified=bool(self.tool_applied), orientation_locked=self.orientation is not None,
+            controller_manual=bool(fresh and state.get('mode') == 1),
+            controller_stopped=bool(fresh and state.get('stopped') and state.get('program_stopped')),
+            cartesian_enabled=bool(self.arm.isChecked()),
+            linear_travel_limit_mm=float(self.base_linear_limit.value()) if hasattr(self, 'base_linear_limit') else 0.)
+
+    @Slot(object, object)
+    def camera_link_move_requested(self, request, future):
+        """Validate a camera-derived relative plane move on the Qt/robot owner thread."""
+        try:
+            snapshot = self.robot_link_snapshot()
+            if not snapshot['motion_ready']:
+                raise ValueError('FR3 Studio is not motion-ready: connect the real robot, verify TCP/base workpiece, align and verify the selected plane, then enable Cartesian motion')
+            if request.get('plane_signature') != snapshot['plane_signature']:
+                raise ValueError('Selected workpiece plane changed since camera calibration; recalibrate or select the matching plane')
+            dx, dy = float(request['dx_mm']), float(request['dy_mm'])
+            if not all(map(math.isfinite, (dx, dy))):
+                raise ValueError('Relative move must be finite')
+            distance = (dx*dx+dy*dy)**.5
+            # Camera verification is intentionally a small commissioning jog,
+            # even when the shared manual-jog limit is configured higher.
+            cap = min(self.base_linear_limit.value(), 10.)
+            if distance < .05 or distance > cap:
+                raise ValueError(f'Camera correction {distance:.2f} mm is outside the per-move limit (0.05–{cap:.1f} mm)')
+            plane = self.current_plane()
+            current = snapshot['plane_xyz']
+            plane_target = [current[0]+dx, current[1]+dy, current[2]]
+            target = plane.to_base(plane_target) if self.motion_frame.currentIndex() == 1 else plane_target
+            if not self.send_move(target, jog=False):
+                raise ValueError('FR3 Studio did not accept the move; check that no other command is running')
+            future.set_result(dict(accepted=True, message='Bounded move accepted by FR3 Studio', target_plane_xyz=plane_target))
+        except Exception as exc:
+            if not future.done():
+                future.set_result(dict(accepted=False, error=str(exc)))
+
     def poll(self):
         if self.connected and not self.client.busy and not self.repeat_direction:
             self.client.call('read')
@@ -1266,6 +1335,8 @@ class MainWindow(QMainWindow):
             self.plane_readout.setText(self.tr('Plane XYZ: —'))
             for index, label in enumerate(self.joint_labels):
                 label.setText(f'J{index+1}')
+        if self.robot_link is not None:
+            self.robot_link.publish(self.robot_link_snapshot())
         jog_reason = self.jog_block_reason(fresh)
         self.jog_status.setText(self.tr('Jog active; release the button to stop.' if self.active_jog else
                                         jog_reason or 'Ready to jog. Hold a button to jog; release to stop.'))
@@ -2080,6 +2151,8 @@ class MainWindow(QMainWindow):
                 # Keep the stop subprocess alive until its result is received.
                 self.client.stop_process.waitForFinished(5500)
         self.client.shutdown()
+        if self.robot_link is not None:
+            self.robot_link.close()
         self.autosave_timer.stop()
         event.accept()
 

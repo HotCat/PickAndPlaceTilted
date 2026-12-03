@@ -397,6 +397,22 @@ class CameraWindowTests(unittest.TestCase):
                 root.close()
                 self.wait_until(lambda: root.camera_window is None)
 
+    def test_planar_mapping_window_has_editable_11_by_8_default(self):
+        class UnavailableLink:
+            def state(self):
+                raise RuntimeError('test bridge is intentionally absent')
+
+        from pcbvision.planar_mapping_window import PlanarMappingWindow
+        dialog = PlanarMappingWindow(self.window, link=UnavailableLink())
+        try:
+            self.assertEqual(dialog.board_cols.value(), 11)
+            self.assertEqual(dialog.board_rows.value(), 8)
+            self.assertAlmostEqual(dialog.square_mm.value(), 1.5)
+            self.assertFalse(dialog.capture.isEnabled())
+            self.assertFalse(dialog.move_button.isEnabled())
+        finally:
+            dialog.close()
+
 
 if __name__ == "__main__":
     unittest.main()

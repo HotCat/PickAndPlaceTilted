@@ -319,6 +319,9 @@ class CameraWindow(QWidget):
         self.snapshot_button.setVisible(not preview_only)
         self.intrinsic_button = QPushButton('Intrinsic calibration / 相机内参标定…')
         self.intrinsic_button.clicked.connect(self.open_intrinsics)
+        self.planar_button = QPushButton('Planar XY calibration / 平面 XY 标定…')
+        self.planar_button.clicked.connect(self.open_planar_mapping)
+        self.planar_window = None
         self.crosshair = QCheckBox("Center crosshair / 中心十字线")
         self.crosshair.setChecked(preview_only)
         self.crosshair.toggled.connect(self._paint_preview)
@@ -413,6 +416,7 @@ class CameraWindow(QWidget):
                        self.live_button, self.snapshot_button):
             sidebar.addWidget(button)
         sidebar.addWidget(self.intrinsic_button)
+        sidebar.addWidget(self.planar_button)
         sidebar.addWidget(self.parameters_group)
         sidebar.addWidget(self.crosshair)
         hint = QLabel(
@@ -550,6 +554,18 @@ class CameraWindow(QWidget):
         self.intrinsic_window.activateWindow()
         self._update_controls()
 
+    def open_planar_mapping(self):
+        if self.planar_window is None:
+            from .planar_mapping_window import PlanarMappingWindow
+            self.planar_window = PlanarMappingWindow(self)
+            self.planar_window.finished.connect(self._planar_mapping_closed)
+        self.planar_window.show()
+        self.planar_window.raise_()
+        self.planar_window.activateWindow()
+
+    def _planar_mapping_closed(self, *_args):
+        self.planar_window = None
+
     def _intrinsics_closed(self):
         self.intrinsic_window = None
         self._update_controls()
@@ -587,6 +603,7 @@ class CameraWindow(QWidget):
             button.setEnabled(enabled and self._is_open)
         self.parameters_group.setEnabled(enabled and self._is_open)
         self.intrinsic_button.setEnabled(enabled and self._is_open)
+        self.planar_button.setEnabled(enabled and self._is_open)
         if self.intrinsic_window is not None:
             self.intrinsic_window.update_capture_available(enabled and self._is_open)
         self.live_button.setText("Stop live view" if self._is_live else "Start live view")
@@ -873,6 +890,9 @@ class CameraWindow(QWidget):
         self._tune_timer.stop()
         self._pending_tunes.clear()
         self._profile_pending = None
+        if self.planar_window is not None:
+            self.planar_window.close()
+            self.planar_window = None
         if self.intrinsic_window is not None:
             self.intrinsic_window.close()
             if self.intrinsic_window is not None:

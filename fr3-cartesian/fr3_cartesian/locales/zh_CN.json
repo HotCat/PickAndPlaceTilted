@@ -567,5 +567,6 @@
   "Rotation jog must keep the TCP position fixed": "旋转点动必须保持 TCP 位置不变",
   "Rotation jog exceeds the configured angular step": "旋转点动超出设定角度步长",
   "+RZ / −RZ rotates at the current TCP position about the selected frame’s +Z axis. Rotation travel limit sets each angular step; hold mode repeats only while the button is held. The same press/release stop behavior applies.": "+RZ / −RZ 在当前 TCP 位置绕所选坐标系 +Z 轴旋转。“旋转行程限制”设置每次角度步长；按住模式仅在持续按住时重复。松开按钮会停止。",
-  "Rotational jog completed": "旋转点动完成"
+  "Rotational jog completed": "旋转点动完成",
+  "Local camera link ready on 127.0.0.1:{port}": "本地相机连接已就绪：127.0.0.1:{port}"
 }
