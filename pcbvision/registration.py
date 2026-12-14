@@ -228,7 +228,11 @@ def coarse_pose(image, board, reference=None, diagnostics=None):
         scales = lengths / span
         angles = np.arctan2(vectors[:, 1], vectors[:, 0]) + np.arctan2(delta[1], delta[0])
         a, b = scales * np.cos(angles), scales * np.sin(angles)
-        valid = (scales >= 12.) & (scales <= 24.)
+        # The original H98 alignment station used roughly 12–24 px/mm. The
+        # native 5 MP preview can be about 1.6× denser, so allow the same CAD
+        # hole/contour model at up to 48 px/mm while the Hough radius range
+        # still rejects circles far outside the fixture-hole size.
+        valid = (scales >= 12.) & (scales <= 48.)
         matrices = np.stack((a, b, b, -a), axis=1).reshape(-1, 2, 2)
         translations = candidates[first, :2] - np.einsum("nij,j->ni", matrices, board.holes[p])
         predicted = np.einsum("ij,nkj->nik", board.holes, matrices) + translations[:, None]

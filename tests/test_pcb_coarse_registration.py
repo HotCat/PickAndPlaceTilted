@@ -70,6 +70,25 @@ class CoarseRegistrationTests(unittest.TestCase):
             fitted, _ = coarse_pose(image, self.board)
         np.testing.assert_allclose(project(self.holes, fitted), project(self.holes, matrix), atol=1e-5)
 
+    def test_native_5mp_scale_is_supported(self):
+        matrix = self.matrix(center=(1296., 972.))
+        matrix[:, :2] *= 1.62
+        matrix[:, 2] = [1296., 972.] - matrix[:, :2] @ [17., 10.]
+        image = self.render_native(matrix, size=(1944, 2592))
+        fitted, _ = coarse_pose(image, self.board)
+        np.testing.assert_allclose(project(self.holes, fitted), project(self.holes, matrix), atol=1.5)
+
+    def render_native(self, matrix, size):
+        height, width = size
+        image = np.full((height, width), 185, np.uint8)
+        polygon = np.rint(project(self.outline, matrix)).astype(np.int32)
+        cv2.fillPoly(image, [polygon], 65)
+        cv2.polylines(image, [polygon], True, 20, 2, cv2.LINE_AA)
+        for point, radius in zip(project(self.holes, matrix), self.board.radii):
+            cv2.circle(image, tuple(np.rint(point).astype(int)), round(radius*np.linalg.norm(matrix[:, 0])),
+                       20, 2, cv2.LINE_AA)
+        return image
+
     def test_partial_contour_cost_tolerates_glared_section_and_ranks_correct_pose(self):
         matrix = self.matrix(25)
         image = self.render(matrix)

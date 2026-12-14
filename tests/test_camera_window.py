@@ -172,6 +172,62 @@ class CameraWindowTests(unittest.TestCase):
         self.assertIn("timed out", self.window.status.text())
         self.assertTrue(self.window.snapshot_button.isEnabled())
 
+    def test_pcb_pose_requires_matching_intrinsics_and_uses_native_snapshot(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch as mock_patch
+        from pcbvision.cad import BoardModel
+
+        self.open_camera()
+        self.addCleanup(self.window._settings.remove, 'pcb/intrinsics_path')
+        self.addCleanup(self.window._settings.remove, 'pcb/dxf_path')
+        self.addCleanup(self.window._settings.remove, 'pcb/layer')
+        self.assertFalse(self.window.pcb_estimate_button.isEnabled())
+        board = BoardModel(
+            np.zeros(2), [np.array([[0., 0.], [20., 0.], [20., 10.], [0., 10.], [0., 0.]])],
+            np.array([[1., 1.], [19., 1.], [1., 9.], [19., 9.]]), np.full(4, .5),
+            ['a', 'b', 'c', 'd'], np.array([20., 10.]), 'mm')
+        valid = {'schema_version': 1, 'kind': 'camera_intrinsics', 'model': 'opencv_pinhole_brown5',
+                 'identity': {'backend': 'hikvision', 'serial': '123', 'image_size': [1600, 1200],
+                              'resolution_id': 0, 'reverse_x': 0, 'reverse_y': 0},
+                 'image_size': [1600, 1200], 'K': [[1000., 0., 800.], [0., 1000., 600.], [0., 0., 1.]],
+                 'D': [0., 0., 0., 0., 0.], 'status': 'fit_complete_requires_independent_validation',
+                 'warnings': []}
+        with tempfile.TemporaryDirectory() as directory:
+            dxf_path = Path(directory) / 'board.dxf'
+            dxf_path.write_text('test')
+            with mock_patch('pcbvision.cad.read_entities', return_value=[{8: ['OUTLINE']}]), \
+                    mock_patch('pcbvision.cad.load_board', return_value=board):
+                self.window._set_pcb_cad(dxf_path, 'OUTLINE')
+            self.assertIs(self.window._pcb_board, board)
+            path = Path(directory) / 'intrinsics.json'
+            path.write_text(json.dumps(valid))
+            self.window._set_pcb_intrinsics(path)
+            self.assertTrue(self.window.pcb_estimate_button.isEnabled())
+
+            mismatched = dict(valid, identity=dict(valid['identity'], image_size=[800, 600]),
+                              image_size=[800, 600])
+            mismatch_path = Path(directory) / 'mismatch.json'
+            mismatch_path.write_text(json.dumps(mismatched))
+            with self.assertRaisesRegex(ValueError, 'image_size'):
+                self.window._set_pcb_intrinsics(mismatch_path)
+
+            def estimate(frame, board, intrinsics):
+                self.assertEqual(frame.shape, (1200, 1600, 3))
+                return {'image': frame, 'matrix': np.array([[1., 0., 0.], [0., -1., 0.]]),
+                        'center_mm': np.array([10., 5.]), 'center_px': np.array([800., 600.]),
+                        'angle_deg': 0., 'scale_px_per_mm': 1.,
+                        'diagnostics': {'method': 'test', 'contour_support': 1.,
+                                        'contour_visible': 1., 'coarse_ms': 3.}}
+
+            with mock_patch('pcbvision.pose_estimation.estimate_pcb_pose', side_effect=estimate), \
+                    mock_patch('pcbvision.pose_estimation.draw_pose_overlay', side_effect=lambda image, board, result: image.copy()):
+                self.window.pcb_estimate_button.click()
+                self.wait_until(lambda: self.window._pcb_pose_job is None and 'CAD area center' in self.window.pcb_result.text())
+            self.assertIn('800.0, 600.0 px', self.window.pcb_result.text())
+            self.assertIsNotNone(self.window._pcb_overlay_frame)
+
     def test_live_sliders_coalesce_edits_without_stopping_preview_or_resetting_drag(self):
         self.open_camera()
         self.window.live_button.click()

@@ -1,9 +1,11 @@
 # Camera preview / 相机预览
 
-The standalone preview reuses the PCB registration tool's camera window, without
-loading CAD, rectification, registration or robot control. Choose either SDK at
-launch. Device enumeration, acquisition and parameter writes run on one worker
-thread; the GUI never owns native camera buffers.
+The standalone preview reuses the PCB registration tool's camera window. It can
+run as a camera-only viewer, rectify frames for calibration workflows, and
+estimate a PCB's coarse image-space pose from CAD. It does not control the
+robot. Choose either SDK at launch. Device enumeration, acquisition and
+parameter writes run on one worker thread; the GUI never owns native camera
+buffers.
 
 Use **Intrinsic calibration / 相机内参标定…** in the preview to collect chessboard
 views, fit K/distortion, inspect pixel errors and export profiles. See the
@@ -21,6 +23,32 @@ verification. It uses FR3 Studio's loopback-only, tokenized link for robot state
 and explicitly confirmed, bounded verification moves. Read the full
 [planar calibration guide / 平面标定说明](planar-camera-calibration.md) before
 using it on the real robot.
+
+## PCB center and rotation from CAD / 通过 CAD 估计 PCB 中心与旋转
+
+In **PCB CAD pose / PCB CAD 位姿**, open the board's ASCII DXF, select the layer
+containing one closed board outline, and select the fitted intrinsic profile
+for the currently open camera. The profile must match the camera backend and
+serial, native resolution preset, image dimensions, and mirror state. Click
+**Estimate PCB pose from snapshot / 拍照估计 PCB 位姿**. The app captures a new
+full-resolution image, undistorts it with the profile's OpenCV Brown-5 `K` and
+`D`, then estimates the CAD pose from the H98 fixture-hole geometry and visible
+partial contour. The green line is the projected CAD outline; the red cross
+marks its area centroid. Results report the centroid in DXF-local millimetres,
+its pixel location in the undistorted image, the CAD `+X` angle (positive
+clockwise in image coordinates), scale, contour support, and fit time. The
+overlay stays on screen until **Resume live preview** is clicked.
+
+The selected DXF/layer and intrinsic file are remembered locally for the next
+preview launch. This parser supports the project's millimetre ASCII DXF recipe;
+binary DWG files must first be exported as DXF. Current registration expects a
+single closed outline and the four H98 corner fixture circles. Pose is an
+image-space coarse estimate for visual aiming, not a robot/workpiece transform,
+hand-eye calibration, or qualified placement result. The frame's `+X` rotation
+is measured relative to camera image axes; it does not by itself say which
+direction the robot should rotate. Validate the overlay and repeatability at
+the intended camera height, focus, lighting, and production resolution before
+using estimates for motion.
 
 ## Launch on this workstation / 本机启动
 

@@ -104,8 +104,9 @@ features without checking the CAD contour. A near-rectangular hole pattern and
 many circular pads can produce incorrect identities, particularly under rotation
 or when a different hole becomes hidden. The local pad search covers only 7 px
 around its seed, so an incorrect coarse pose also causes probe-pad detection
-failures. Fixed Hough radii (8–20 px) and the 12–24 px/mm scale interval remain
-prototype assumptions.
+failures. Fixed Hough radii (8–20 px) and the 12–48 px/mm scale interval remain
+prototype assumptions; the extended scale interval includes the full-resolution
+5 MP camera mode but is not a general scale-independent circle detector.
 
 Coarse registration now evaluates all six CAD-hole pairs against distinct image
 circles, requiring at least three supporting holes. An oriented edge-distance

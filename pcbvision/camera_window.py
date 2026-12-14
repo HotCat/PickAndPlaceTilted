@@ -5,10 +5,11 @@ import queue
 import math
 import threading
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QSettings, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
@@ -266,6 +267,27 @@ class CameraWorker(QThread):
                     self.message.emit(f"Camera cleanup: {exc}")
 
 
+class PcbPoseJob(QThread):
+    """Run full-resolution undistortion and CAD registration off the UI thread."""
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, frame, board, intrinsics, parent=None):
+        super().__init__(parent)
+        self.frame = frame
+        self.board = board
+        self.intrinsics = intrinsics
+
+    def run(self):
+        try:
+            from .pose_estimation import draw_pose_overlay, estimate_pcb_pose
+            result = estimate_pcb_pose(self.frame, self.board, self.intrinsics)
+            result['overlay'] = draw_pose_overlay(result['image'], self.board, result)
+            self.succeeded.emit(result)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class CameraWindow(QWidget):
     snapshot_ready = Signal(object)
     closed = Signal()
@@ -292,6 +314,14 @@ class CameraWindow(QWidget):
         self._pending_tunes = {}
         self._tuning = False
         self._profile_pending = None
+        self._settings = QSettings('PickPlaceVision', 'CameraPreview')
+        self._pcb_board = None
+        self._pcb_dxf_path = ''
+        self._pcb_intrinsics = None
+        self._pcb_pose_pending = False
+        self._pcb_pose_job = None
+        self._pcb_overlay_frame = None
+        self._close_after_pose = False
         self._tune_timer = QTimer(self)
         self._tune_timer.setSingleShot(True)
         self._tune_timer.setInterval(100)
@@ -322,6 +352,31 @@ class CameraWindow(QWidget):
         self.planar_button = QPushButton('Planar XY calibration / 平面 XY 标定…')
         self.planar_button.clicked.connect(self.open_planar_mapping)
         self.planar_window = None
+        self.pcb_group = QGroupBox('PCB CAD pose / PCB CAD 位姿')
+        pcb_form = QVBoxLayout(self.pcb_group)
+        self.pcb_cad_button = QPushButton('Open PCB CAD (DXF)… / 打开 PCB CAD (DXF)…')
+        self.pcb_cad_button.clicked.connect(self._choose_pcb_cad)
+        self.pcb_cad_info = QLabel('Load a closed PCB outline DXF / 载入闭合的 PCB 外形 DXF')
+        self.pcb_cad_info.setWordWrap(True)
+        self.pcb_layer_combo = QComboBox()
+        self.pcb_layer_combo.setToolTip('Select the DXF layer containing one closed board outline / 选择包含单一闭合板框的 DXF 图层')
+        self.pcb_layer_combo.currentIndexChanged.connect(self._load_pcb_layer)
+        self.pcb_intrinsics_button = QPushButton('Select matching camera intrinsics… / 选择匹配的相机内参…')
+        self.pcb_intrinsics_button.clicked.connect(self._choose_pcb_intrinsics)
+        self.pcb_intrinsics_info = QLabel('Intrinsics required for undistortion / 需要相机内参以进行去畸变')
+        self.pcb_intrinsics_info.setWordWrap(True)
+        self.pcb_estimate_button = QPushButton('Estimate PCB pose from snapshot / 拍照估计 PCB 位姿')
+        self.pcb_estimate_button.clicked.connect(self._request_pcb_pose)
+        self.pcb_resume_button = QPushButton('Resume live preview / 恢复实时预览')
+        self.pcb_resume_button.clicked.connect(self._resume_pcb_preview)
+        self.pcb_result = QLabel('Center: — · Rotation: —')
+        self.pcb_result.setWordWrap(True)
+        self.pcb_result.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        for widget in (self.pcb_cad_button, self.pcb_cad_info, self.pcb_layer_combo,
+                       self.pcb_intrinsics_button, self.pcb_intrinsics_info,
+                       self.pcb_estimate_button, self.pcb_resume_button, self.pcb_result):
+            pcb_form.addWidget(widget)
+        self.pcb_group.setToolTip('Pose uses the selected DXF outline and fixture-hole geometry. A camera-matched intrinsic profile is required.')
         self.crosshair = QCheckBox("Center crosshair / 中心十字线")
         self.crosshair.setChecked(preview_only)
         self.crosshair.toggled.connect(self._paint_preview)
@@ -417,6 +472,7 @@ class CameraWindow(QWidget):
             sidebar.addWidget(button)
         sidebar.addWidget(self.intrinsic_button)
         sidebar.addWidget(self.planar_button)
+        sidebar.addWidget(self.pcb_group)
         sidebar.addWidget(self.parameters_group)
         sidebar.addWidget(self.crosshair)
         hint = QLabel(
@@ -454,6 +510,7 @@ class CameraWindow(QWidget):
         self.worker.state_changed.connect(self._set_state)
         self.worker.preview_ready.connect(self._show_preview)
         self.worker.snapshot_ready.connect(self._deliver_snapshot)
+        self.snapshot_ready.connect(self._pcb_pose_snapshot)
         self.worker.calibration_frame_ready.connect(self._deliver_calibration_frame)
         self.worker.tuning_done.connect(self._tuning_done)
         self.worker.profile_finished.connect(self._profile_finished)
@@ -469,6 +526,12 @@ class CameraWindow(QWidget):
         self.apply_button.clicked.connect(self._apply_parameters)
         self.worker.start()
         self._submit("scan")
+        saved_cad = self._settings.value('pcb/dxf_path', '', type=str)
+        if saved_cad and Path(saved_cad).is_file():
+            try:
+                self._set_pcb_cad(saved_cad, self._settings.value('pcb/layer', 'KEEPOUTLAYER', type=str))
+            except Exception as exc:
+                self.pcb_cad_info.setText(f'Saved CAD could not be loaded: {exc}')
 
     def _submit(self, command, value=None):
         if self._busy or self._closing:
@@ -521,6 +584,9 @@ class CameraWindow(QWidget):
 
     @Slot(str)
     def _message(self, text):
+        if self._pcb_pose_pending and text.startswith('Snapshot failed:'):
+            self._pcb_pose_pending = False
+            self._update_controls()
         self.status.setText(text)
         if self.log_stdout:
             print(f'{time.strftime("%H:%M:%S")}  {text}', flush=True)
@@ -570,6 +636,194 @@ class CameraWindow(QWidget):
         self.intrinsic_window = None
         self._update_controls()
 
+    def _choose_pcb_cad(self):
+        initial = self._pcb_dxf_path or str(Path.home() / 'Downloads')
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Open PCB outline CAD / 打开 PCB 外形 CAD', initial,
+            'ASCII DXF (*.dxf);;All files (*)')
+        if path:
+            try:
+                self._set_pcb_cad(path)
+            except Exception as exc:
+                self._pcb_board = None
+                self.pcb_cad_info.setText(f'CAD load failed: {exc}')
+                self._message(f'PCB CAD load failed: {exc}')
+            self._update_controls()
+
+    def _set_pcb_cad(self, path, preferred_layer=None):
+        from .cad import read_entities
+        path = str(Path(path).expanduser().resolve())
+        entities = read_entities(path)
+        layers = sorted({entity.get(8, [''])[0] for entity in entities if entity.get(8, [''])[0]})
+        if not layers:
+            raise ValueError('DXF has no named entity layers')
+        previous = preferred_layer or self._settings.value('pcb/layer', 'KEEPOUTLAYER', type=str)
+        self._pcb_dxf_path = path
+        self.pcb_layer_combo.blockSignals(True)
+        self.pcb_layer_combo.clear()
+        self.pcb_layer_combo.addItems(layers)
+        index = self.pcb_layer_combo.findText(previous)
+        if index < 0:
+            index = self.pcb_layer_combo.findText('KEEPOUTLAYER')
+        self.pcb_layer_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.pcb_layer_combo.blockSignals(False)
+        self._load_pcb_layer()
+
+    def _load_pcb_layer(self, *_):
+        if not self._pcb_dxf_path or self.pcb_layer_combo.currentIndex() < 0:
+            return
+        layer = self.pcb_layer_combo.currentText()
+        try:
+            from .cad import load_board
+            board = load_board(self._pcb_dxf_path, layer)
+            self._pcb_board = board
+            self._settings.setValue('pcb/dxf_path', self._pcb_dxf_path)
+            self._settings.setValue('pcb/layer', layer)
+            self._pcb_overlay_frame = None
+            self.pcb_result.setText('Center: — · Rotation: —')
+            self.pcb_cad_info.setText(f'{Path(self._pcb_dxf_path).name} · {layer}\n'
+                                      f'{board.size[0]:.3f} × {board.size[1]:.3f} mm · '
+                                      f'{len(board.holes)} fixture circles · {len(board.outline)} outline segments')
+            self._message(f'PCB CAD loaded: {Path(self._pcb_dxf_path).name} · {layer}')
+        except Exception as exc:
+            self._pcb_board = None
+            self.pcb_cad_info.setText(f'Layer {layer} is not a supported PCB board outline: {exc}')
+        self._update_controls()
+
+    def _camera_intrinsic_identity(self):
+        return {
+            'backend': self.camera_name.lower(),
+            'serial': (self._opened_device or {}).get('sn', ''),
+            'native_size': list(self._native_frame_size or ()),
+            'resolution_id': self._active_resolution_id,
+            'reverse_x': self.reverse_x.isChecked(),
+            'reverse_y': self.reverse_y.isChecked(),
+        }
+
+    def _choose_pcb_intrinsics(self):
+        initial = str(Path.home() / '.local/share/pickplace-workbench/camera-calibration')
+        saved = self._settings.value('pcb/intrinsics_path', '', type=str)
+        if saved and Path(saved).exists():
+            initial = saved
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Select fitted camera intrinsics / 选择已拟合的相机内参', initial,
+            'Fitted intrinsics (intrinsics.json camera-intrinsics.json);;JSON (*.json)')
+        if path:
+            try:
+                self._set_pcb_intrinsics(path)
+            except Exception as exc:
+                self._pcb_intrinsics = None
+                self.pcb_intrinsics_info.setText(f'Intrinsics rejected: {exc}')
+                self._message(f'PCB pose intrinsics rejected: {exc}')
+                self._update_controls()
+
+    def _set_pcb_intrinsics(self, path):
+        from .planar_affine import CameraIntrinsics
+        if not self._is_open:
+            raise ValueError('Open a camera before selecting its intrinsic calibration')
+        intrinsics = CameraIntrinsics.load(path, self._camera_intrinsic_identity())
+        self._pcb_intrinsics = intrinsics
+        self._settings.setValue('pcb/intrinsics_path', intrinsics.path)
+        warning = ('\nReview warnings: ' + '; '.join(intrinsics.warnings)) if intrinsics.warnings else ''
+        self.pcb_intrinsics_info.setText(f'{Path(intrinsics.path).name} · {intrinsics.status}{warning}')
+        self.pcb_intrinsics_info.setToolTip(intrinsics.path)
+        self._pcb_overlay_frame = None
+        self._update_controls()
+        self._message(f'PCB pose undistortion profile selected: {intrinsics.path}')
+
+    def _restore_pcb_intrinsics(self):
+        path = self._settings.value('pcb/intrinsics_path', '', type=str)
+        if not path or not Path(path).is_file():
+            self._pcb_intrinsics = None
+            self.pcb_intrinsics_info.setText('Select matching fitted intrinsics to undistort PCB pose images')
+            return
+        try:
+            self._set_pcb_intrinsics(path)
+        except Exception as exc:
+            self._pcb_intrinsics = None
+            self.pcb_intrinsics_info.setText(f'Saved profile does not match this camera: {exc}')
+
+    def _request_pcb_pose(self):
+        if self._pcb_board is None:
+            self._message('Load a supported closed-outline DXF first')
+            return
+        if not self._is_open:
+            self._message('Open the camera before estimating PCB pose')
+            return
+        if self._pcb_intrinsics is None:
+            self._message('Select matching fitted camera intrinsics before PCB pose estimation')
+            return
+        if self._busy or self._pcb_pose_job is not None:
+            return
+        try:
+            # Re-check calibration identity at use time in case the operator
+            # applied a different resolution or mirror mode after selection.
+            from .planar_affine import CameraIntrinsics
+            self._pcb_intrinsics = CameraIntrinsics.load(
+                self._pcb_intrinsics.path, self._camera_intrinsic_identity())
+            self._pcb_pose_pending = True
+            self._update_controls()
+            self.capture_snapshot()
+        except Exception as exc:
+            self._pcb_pose_pending = False
+            self._message(f'Cannot start PCB pose estimate: {exc}')
+
+    @Slot(object)
+    def _pcb_pose_snapshot(self, frame):
+        if not self._pcb_pose_pending or self._closing:
+            return
+        self._pcb_pose_pending = False
+        self._pcb_pose_job = PcbPoseJob(frame.copy(), self._pcb_board, self._pcb_intrinsics, self)
+        self._pcb_pose_job.succeeded.connect(self._pcb_pose_succeeded)
+        self._pcb_pose_job.failed.connect(self._pcb_pose_failed)
+        self._pcb_pose_job.finished.connect(self._pcb_pose_finished)
+        self.pcb_result.setText('Estimating CAD contour pose… / 正在估计 CAD 轮廓位姿…')
+        self._update_controls()
+        self._pcb_pose_job.start()
+
+    @Slot(object)
+    def _pcb_pose_succeeded(self, result):
+        if self._closing:
+            return
+        self._pcb_overlay_frame = result['overlay'].copy()
+        rgb = cv2.cvtColor(self._pcb_overlay_frame, cv2.COLOR_BGR2RGB)
+        self._preview_image = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0],
+                                     QImage.Format_RGB888).copy()
+        self._paint_preview()
+        details = result['diagnostics']
+        self.pcb_result.setText(
+            f"CAD area center: {result['center_mm'][0]:.2f}, {result['center_mm'][1]:.2f} mm from DXF origin\n"
+            f"Image center: {result['center_px'][0]:.1f}, {result['center_px'][1]:.1f} px\n"
+            f"CAD +X rotation: {result['angle_deg']:+.2f}° (clockwise in image)\n"
+            f"Scale: {result['scale_px_per_mm']:.3f} px/mm · method: {details.get('method', 'CAD contour')}\n"
+            f"Contour support: {details.get('contour_support', 0.)*100:.1f}% · "
+            f"visible: {details.get('contour_visible', 0.)*100:.1f}% · "
+            f"fit time: {details.get('coarse_ms', 0.):.0f} ms")
+        self._message(f"PCB pose estimated from undistorted native frame: center=({result['center_px'][0]:.1f}, "
+                       f"{result['center_px'][1]:.1f}) px, angle={result['angle_deg']:+.2f}°; "
+                       f"{details.get('method', 'CAD contour')}")
+
+    @Slot(str)
+    def _pcb_pose_failed(self, error):
+        self._pcb_overlay_frame = None
+        self.pcb_result.setText(f'Pose estimate failed: {error}')
+        self._message(f'PCB pose estimate failed: {error}')
+
+    @Slot()
+    def _pcb_pose_finished(self):
+        job = self._pcb_pose_job
+        self._pcb_pose_job = None
+        if job is not None:
+            job.deleteLater()
+        self._update_controls()
+        if self._close_after_pose:
+            QTimer.singleShot(0, self.close)
+
+    def _resume_pcb_preview(self):
+        self._pcb_overlay_frame = None
+        self._update_controls()
+        self._message('Live preview resumed')
+
     def capture_intrinsic_frame(self):
         if self._busy or not self._is_open or not self._opened_device:
             raise RuntimeError('Open the camera and wait for it to become idle / 请先打开相机并等待')
@@ -592,6 +846,12 @@ class CameraWindow(QWidget):
             self.preview.setText("Camera closed")
         if changed:
             self._refresh_profiles()
+            self._pcb_overlay_frame = None
+            if opened:
+                self._restore_pcb_intrinsics()
+            else:
+                self._pcb_intrinsics = None
+                self.pcb_intrinsics_info.setText('Open the camera to validate its intrinsic profile / 打开相机后验证内参配置')
         self._update_controls()
 
     def _update_controls(self):
@@ -604,6 +864,13 @@ class CameraWindow(QWidget):
         self.parameters_group.setEnabled(enabled and self._is_open)
         self.intrinsic_button.setEnabled(enabled and self._is_open)
         self.planar_button.setEnabled(enabled and self._is_open)
+        self.pcb_intrinsics_button.setEnabled(enabled and self._is_open)
+        self.pcb_cad_button.setEnabled(enabled and not self._pcb_pose_pending and self._pcb_pose_job is None)
+        self.pcb_layer_combo.setEnabled(bool(self._pcb_dxf_path) and not self._pcb_pose_pending and self._pcb_pose_job is None)
+        self.pcb_estimate_button.setEnabled(bool(enabled and self._is_open and self._pcb_board is not None
+                                                and self._pcb_intrinsics is not None and not self._pcb_pose_pending
+                                                and self._pcb_pose_job is None))
+        self.pcb_resume_button.setEnabled(self._pcb_overlay_frame is not None)
         if self.intrinsic_window is not None:
             self.intrinsic_window.update_capture_available(enabled and self._is_open)
         self.live_button.setText("Stop live view" if self._is_live else "Start live view")
@@ -850,6 +1117,10 @@ class CameraWindow(QWidget):
     def _show_preview(self, frame):
         if self._closing:
             return
+        # Keep the CAD overlay visible until the operator explicitly resumes
+        # live video; otherwise the next 18 Hz camera frame would hide results.
+        if self._pcb_overlay_frame is not None:
+            return
         if frame.ndim == 2:
             frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -890,6 +1161,10 @@ class CameraWindow(QWidget):
         self._tune_timer.stop()
         self._pending_tunes.clear()
         self._profile_pending = None
+        if self._pcb_pose_job is not None and self._pcb_pose_job.isRunning():
+            self._close_after_pose = True
+            event.ignore()
+            return
         if self.planar_window is not None:
             self.planar_window.close()
             self.planar_window = None
