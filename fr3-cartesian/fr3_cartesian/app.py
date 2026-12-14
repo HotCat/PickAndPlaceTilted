@@ -1329,10 +1329,17 @@ class MainWindow(QMainWindow):
                 move_target = current if self.motion_frame.currentIndex() == 0 else plane.to_base(current)
                 if not self.send_move(move_target, jog=False, orientation=orientation, rotation_step=abs(yaw_delta)):
                     raise ValueError('FR3 Studio did not accept the bounded yaw correction')
-                # Keep the app's orientation lock in step with the deliberate
-                # camera-driven yaw change. Otherwise a later XY move is
-                # validated against the pre-yaw lock and disarms Cartesian
-                # motion, unlike the normal +RZ/-RZ teaching controls.
+                # send_move() queues an asynchronous robot command. The camera
+                # bridge can request the next pixel-centering translation as
+                # soon as this request is accepted, so keep the commanded
+                # attitude as the orientation reference immediately. This is
+                # the same optimistic update used by the manual +RZ/-RZ jog.
+                # Mark the move pending as well: completed() replaces this
+                # commanded value with measured controller feedback, avoiding
+                # cumulative orientation error if the controller rounds or
+                # slightly adjusts the requested yaw. Without this handoff,
+                # the subsequent XY move is checked against the pre-yaw lock
+                # and can disarm Cartesian motion after a successful rotation.
                 self.orientation = list(orientation)
                 self.saved_orientation = list(orientation)
                 self.rotation_jog_pending = True

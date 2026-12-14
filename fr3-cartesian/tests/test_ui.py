@@ -181,6 +181,13 @@ def test_camera_bridge_accepts_bounded_move_to_first_xy_pose(tmp_path, monkeypat
 
 
 def test_camera_yaw_move_updates_orientation_lock_for_following_xy_move(tmp_path, monkeypatch):
+    """A camera yaw correction must not invalidate the next XY request.
+
+    The camera preview and FR3 Studio communicate asynchronously. Model the
+    accepted yaw command, then its measured completion, and finally the next
+    camera translation. This catches stale orientation-lock state without
+    connecting to or moving a physical robot.
+    """
     from concurrent.futures import Future
     from fr3_cartesian.worker import Session
     app = QApplication.instance() or QApplication([])
