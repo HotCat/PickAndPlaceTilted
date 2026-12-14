@@ -1329,6 +1329,13 @@ class MainWindow(QMainWindow):
                 move_target = current if self.motion_frame.currentIndex() == 0 else plane.to_base(current)
                 if not self.send_move(move_target, jog=False, orientation=orientation, rotation_step=abs(yaw_delta)):
                     raise ValueError('FR3 Studio did not accept the bounded yaw correction')
+                # Keep the app's orientation lock in step with the deliberate
+                # camera-driven yaw change. Otherwise a later XY move is
+                # validated against the pre-yaw lock and disarms Cartesian
+                # motion, unlike the normal +RZ/-RZ teaching controls.
+                self.orientation = list(orientation)
+                self.saved_orientation = list(orientation)
+                self.rotation_jog_pending = True
                 future.set_result(dict(accepted=True, message='Bounded camera yaw move accepted by FR3 Studio',
                                        target_plane_xyz=current, yaw_delta_deg=yaw_delta))
                 return

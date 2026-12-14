@@ -180,6 +180,70 @@ def test_camera_bridge_accepts_bounded_move_to_first_xy_pose(tmp_path, monkeypat
         app.processEvents()
 
 
+def test_camera_yaw_move_updates_orientation_lock_for_following_xy_move(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from fr3_cartesian.worker import Session
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'camera-yaw-lock.ini'), QSettings.IniFormat), backend='simulator')
+    sent = []
+    try:
+        plane = Plane.teach('camera-yaw-lock', [[0, 0, 0], [100, 0, 0], [0, 100, 0]])
+        window.current_plane = lambda: plane
+        window.connected = True
+        window.client.simulation = False
+        window.state = Session().read()
+        window.state.update(tcp=[20., 20., 40., 0., 0., 0.], safe=True, errors=[0, 0], enabled=True,
+                            stopped=True, program_stopped=True, mode=1, user=0, tool=1)
+        window.state_time = time.monotonic()
+        window.tool_applied = True
+        window.orientation = [0., 0., 0.]
+        window.saved_orientation = [0., 0., 0.]
+        window.base_rotation_limit.setValue(5.)
+        window.axes_verified.setChecked(True)
+        window.arm.blockSignals(True); window.arm.setChecked(True); window.arm.blockSignals(False)
+        window.camera_unfocused_motion.setChecked(True)
+        monkeypatch.setattr(window, 'isActiveWindow', lambda: False)
+        monkeypatch.setattr(window, 'send_move', lambda *args, **kwargs: sent.append((args, kwargs)) or True)
+        snapshot = window.robot_link_snapshot()
+        future = Future()
+        window.camera_link_move_requested({'plane_signature': snapshot['plane_signature'],
+                                           'yaw_delta_deg': 4., 'expected_z_mm': 40.,
+                                           'z_tolerance_mm': .5}, future)
+        assert future.result()['accepted'] is True
+        assert window.rotation_jog_pending is True
+        assert window.orientation != [0., 0., 0.]
+
+        # The worker reports its measured final orientation. Completion must
+        # commit that reading as the new lock before a subsequent XY command.
+        measured = Session().read()
+        measured.update(tcp=[20., 20., 40., 0., 0., 4.], safe=True, errors=[0, 0], enabled=True,
+                        stopped=True, program_stopped=True, mode=1, user=0, tool=1,
+                        tcp_verified=True, tool_offset=[0., 0., 0., 0., 0., 0.])
+        window.tool_result = {'tool': [0., 0., 0., 0., 0., 0.]}
+        window.source = 'robot'
+        window.completed('move', measured)
+        assert window.orientation == measured['tcp'][3:]
+        assert window.saved_orientation == measured['tcp'][3:]
+        assert window.rotation_jog_pending is False
+        assert window.arm.isChecked()
+        assert window.robot_link_snapshot()['motion_ready'] is True
+
+        # A follow-up camera translation should now pass the same orientation
+        # lock checks that a manual +RZ/-RZ teaching step passes.
+        next_snapshot = window.robot_link_snapshot()
+        follow_up = Future()
+        window.camera_link_move_requested({'plane_signature': next_snapshot['plane_signature'],
+                                           'dx_mm': 1., 'dy_mm': 0., 'expected_z_mm': 40.,
+                                           'z_tolerance_mm': .5}, follow_up)
+        assert follow_up.result()['accepted'] is True
+        assert len(sent) == 2
+        assert window.orientation == measured['tcp'][3:]
+    finally:
+        window.connected = False
+        window.close()
+        app.processEvents()
+
+
 def test_auto_plane_alignment_sends_in_place_rotation_and_locks_confirmed_orientation(tmp_path, monkeypatch):
     from fr3_cartesian.geometry import rotation, perpendicular_tool_orientation
     from fr3_cartesian.worker import Session
