@@ -285,18 +285,19 @@ class PlanarMappingWindow(QDialog):
             self.refresh_robot_state()
         self.refresh_robot_state()
 
-    def _prepare_frame(self, frame):
-        if self.intrinsics is None:
+    def _prepare_frame(self, frame, intrinsics=None):
+        intrinsics = intrinsics or self.intrinsics
+        if intrinsics is None:
             raise ValueError('Select a matching fitted intrinsic profile before capturing or fitting')
         if self._camera_identity() != {
-                'backend': self.intrinsics.identity.get('backend', '').lower(),
-                'serial': self.intrinsics.identity.get('serial', ''),
-                'native_size': list(self.intrinsics.identity.get('image_size') or []),
-                'resolution_id': self.intrinsics.identity.get('resolution_id'),
-                'reverse_x': bool(self.intrinsics.identity.get('reverse_x')),
-                'reverse_y': bool(self.intrinsics.identity.get('reverse_y'))}:
+                'backend': intrinsics.identity.get('backend', '').lower(),
+                'serial': intrinsics.identity.get('serial', ''),
+                'native_size': list(intrinsics.identity.get('image_size') or []),
+                'resolution_id': intrinsics.identity.get('resolution_id'),
+                'reverse_x': bool(intrinsics.identity.get('reverse_x')),
+                'reverse_y': bool(intrinsics.identity.get('reverse_y'))}:
             raise ValueError('Camera identity, resolution or mirror mode differs from the selected intrinsic profile')
-        return self.intrinsics.undistort_image(frame)
+        return intrinsics.undistort_image(frame)
 
     @staticmethod
     def _state_summary(state):
@@ -404,7 +405,11 @@ class PlanarMappingWindow(QDialog):
             yaw_deg = plane_yaw_from_pose(state['tcp_rpy'], state['plane']['basis'])
         except Exception as exc:
             QMessageBox.warning(self, 'Invalid TCP orientation', str(exc)); return
-        self.pending_capture_state = {'state': state, 'kind': kind, 'yaw_deg': yaw_deg}
+        # Bind this asynchronous snapshot to the exact intrinsic profile used
+        # when the operator requested it. A later UI event/window instance
+        # cannot accidentally clear or replace the calibration mid-capture.
+        self.pending_capture_state = {'state': state, 'kind': kind, 'yaw_deg': yaw_deg,
+                                      'intrinsics': self.intrinsics}
         try:
             self.camera.capture_snapshot()
             self.status.setText(f'Capturing native-resolution {kind.upper()} frame… keep the robot stopped.')
@@ -414,16 +419,23 @@ class PlanarMappingWindow(QDialog):
 
     def _snapshot_ready(self, frame):
         self._last_raw_frame = np.asarray(frame).copy()
+        pending = self.pending_capture_state
+        # snapshot_ready is also emitted for unrelated snapshots. Only a
+        # requested calibration capture requires undistortion here; live
+        # preview frames are independently handled by _live_frame.
+        if pending is None:
+            return
         try:
-            self.latest_frame = self._prepare_frame(self._last_raw_frame)
+            self.latest_frame = self._prepare_frame(self._last_raw_frame, pending.get('intrinsics'))
         except Exception as exc:
             QMessageBox.warning(self, 'Undistortion failed', str(exc))
+            self.pending_capture_state = None
             return
         self.native_size = (int(self.latest_frame.shape[1]), int(self.latest_frame.shape[0]))
         self.view.set_frame(self.latest_frame)
         if self.pending_capture_state is None:
             return
-        pending, self.pending_capture_state = self.pending_capture_state, None
+        self.pending_capture_state = None
         state, kind = pending['state'], pending['kind']
         try:
             current = self.link.state()

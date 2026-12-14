@@ -437,6 +437,24 @@ class CameraWindowTests(unittest.TestCase):
         self.assertLess(center.green(), 80)
         self.assertLess(center.blue(), 80)
 
+    def test_unrequested_camera_snapshot_does_not_try_planar_undistortion(self):
+        from unittest.mock import patch as mock_patch
+        from pcbvision.planar_mapping_window import PlanarMappingWindow
+
+        class UnavailableLink:
+            def state(self):
+                raise RuntimeError('test bridge is intentionally absent')
+
+        dialog = PlanarMappingWindow(self.window, link=UnavailableLink())
+        try:
+            self.assertIsNone(dialog.intrinsics)
+            with mock_patch('pcbvision.planar_mapping_window.QMessageBox.warning') as warning:
+                dialog._snapshot_ready(np.zeros((24, 32, 3), np.uint8))
+            warning.assert_not_called()
+            self.assertIsNone(dialog.pending_capture_state)
+        finally:
+            dialog.close()
+
 
 if __name__ == "__main__":
     unittest.main()
