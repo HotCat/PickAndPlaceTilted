@@ -153,6 +153,9 @@ class PlanarMappingWindow(QDialog):
         self.capture_yaw = QPushButton('Capture yaw rotation (0/3) / 采集偏航点')
         self.capture_xy.clicked.connect(lambda: self.capture_view('xy'))
         self.capture_yaw.clicked.connect(lambda: self.capture_view('yaw'))
+        self.goto_pivot_button = QPushButton('Move to first XY capture (yaw pivot)… / 移动到首个 XY 标定点（偏航轴心）…')
+        self.goto_pivot_button.clicked.connect(self.move_to_first_xy)
+        self.goto_pivot_button.setEnabled(False)
         self.delete = QPushButton('Delete selected calibration view / 删除选中的标定视图')
         self.delete.setEnabled(False)
         self.fit_button = QPushButton('Fit 12-pose calibration / 拟合 12 点标定')
@@ -200,7 +203,7 @@ class PlanarMappingWindow(QDialog):
         controls = QGridLayout()
         for i, widget in enumerate((self.capture_xy, self.capture_yaw, self.fit_button, self.save_button, self.load_button)):
             controls.addWidget(widget, i//2, i%2)
-        left = QVBoxLayout(); left.addLayout(form); left.addLayout(controls); left.addWidget(QLabel('Calibration views (9 XY + 3 yaw) / 标定视图')); left.addWidget(self.views, 1); left.addWidget(self.delete)
+        left = QVBoxLayout(); left.addLayout(form); left.addLayout(controls); left.addWidget(QLabel('Calibration views (9 XY + 3 yaw) / 标定视图')); left.addWidget(self.views, 1); left.addWidget(self.delete); left.addWidget(self.goto_pivot_button)
         left.addWidget(self.fit_label); left.addWidget(self.state_label)
         right = QVBoxLayout(); right.addWidget(self.view, 1); right.addWidget(self.target_label); right.addWidget(self.z_status); right.addWidget(self.z_tolerance); right.addWidget(self.move_cap); right.addWidget(self.move_button); right.addWidget(self.rotate_button); right.addWidget(self.restore_z_button); right.addWidget(self.status)
         body = QHBoxLayout(); body.addLayout(left, 0); body.addLayout(right, 1)
@@ -327,6 +330,7 @@ class PlanarMappingWindow(QDialog):
         self.capture_yaw.setText(f'Capture yaw rotation ({yaw_count}/3) / 采集偏航点')
         self.capture_xy.setEnabled(ready and xy_count < 9)
         self.capture_yaw.setEnabled(ready and xy_count == 9 and yaw_count < 3)
+        self.goto_pivot_button.setEnabled(bool(ready and state.get('motion_ready') and xy_count == 9 and yaw_count < 3))
 
     def _update_z_controls(self, state):
         if self.calibration is None or state is None or not state.get('plane_xyz'):
@@ -340,6 +344,40 @@ class PlanarMappingWindow(QDialog):
         self.z_status.setText(f'Workpiece Z current {current_z:.2f} mm · calibrated {saved_z:.2f} mm · Δ {difference:+.2f} mm · '
                               + ('MATCH' if matches else 'MISMATCH — vision moves are blocked'))
         self.restore_z_button.setEnabled(bool(state.get('motion_ready') and not matches))
+
+    def move_to_first_xy(self):
+        """Return to the first translation pose so yaw captures share its pivot."""
+        try:
+            xy_samples = [sample for sample in self.samples if sample.capture_kind == 'xy']
+            if len(xy_samples) != 9:
+                raise ValueError('Capture all nine XY translation views before returning to the yaw pivot')
+            state = self.link.state()
+            if not state.get('motion_ready'):
+                raise ValueError(self._state_summary(state))
+            first = xy_samples[0]
+            if state.get('plane_signature') != first.plane_signature:
+                raise ValueError('The active FR3 workpiece plane differs from this calibration')
+            target = [first.robot_xy_mm[0], first.robot_xy_mm[1], first.robot_z_mm]
+            current = state.get('plane_xyz')
+            if not current or len(current) != 3:
+                raise ValueError('FR3 Studio has no fresh workpiece-plane TCP position')
+            distance = float(np.linalg.norm(np.asarray(target)-np.asarray(current, dtype=float)))
+            if distance < .05:
+                self.status.setText('TCP is already at the first XY calibration pivot within 0.05 mm.')
+                return
+            if distance > 100.:
+                raise ValueError(f'The pivot is {distance:.1f} mm away, beyond Studio’s 100 mm single-move limit. Reposition closer with jog controls, then retry.')
+            if QMessageBox.question(self, 'Return to yaw pivot',
+                    f'Move the TCP in the selected workpiece plane to the first XY capture?\n\n'
+                    f'Current: X={current[0]:.2f}, Y={current[1]:.2f}, Z={current[2]:.2f} mm\n'
+                    f'Target:  X={target[0]:.2f}, Y={target[1]:.2f}, Z={target[2]:.2f} mm\n'
+                    f'Straight-line distance: {distance:.1f} mm (maximum 100 mm). The current locked orientation is preserved.',
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            result = self.link.move_to_plane(state, target)
+            self.status.setText(result.get('message', 'Move to first XY capture accepted by FR3 Studio. Wait for motion to finish before capturing yaw views.'))
+        except Exception as exc:
+            QMessageBox.warning(self, 'Yaw-pivot move rejected', str(exc))
 
     @staticmethod
     def _orientation_difference(first, second):

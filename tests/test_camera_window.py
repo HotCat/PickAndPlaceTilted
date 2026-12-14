@@ -494,6 +494,37 @@ class CameraWindowTests(unittest.TestCase):
         finally:
             dialog.close()
 
+    def test_planar_window_can_request_move_to_first_xy_pivot(self):
+        from unittest.mock import patch as mock_patch
+        from pcbvision.planar_affine import PlanarSample
+        from pcbvision.planar_mapping_window import PlanarMappingWindow
+
+        class ReadyLink:
+            def __init__(self):
+                self.target = None
+            def state(self):
+                return {'motion_ready': True, 'plane_signature': 'same-plane',
+                        'plane_xyz': [30., 30., 10.]}
+            def move_to_plane(self, _state, target):
+                self.target = target
+                return {'accepted': True, 'message': 'queued by FR3 Studio'}
+
+        from PySide6.QtWidgets import QMessageBox
+        link = ReadyLink()
+        dialog = PlanarMappingWindow(self.window, link=link)
+        try:
+            dialog.samples = [PlanarSample('', [float(i), float(i)], [5.+i, 8.+i],
+                                           [0., 0., 0.], 12., 0., 'xy')
+                              for i in range(9)]
+            for sample in dialog.samples:
+                sample.plane_signature = 'same-plane'
+            with mock_patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes):
+                dialog.move_to_first_xy()
+            self.assertEqual(link.target, [5., 8., 12.])
+            self.assertIn('queued by FR3 Studio', dialog.status.text())
+        finally:
+            dialog.close()
+
 
 if __name__ == "__main__":
     unittest.main()

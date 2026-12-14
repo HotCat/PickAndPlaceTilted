@@ -1284,6 +1284,20 @@ class MainWindow(QMainWindow):
                 raise ValueError('FR3 Studio is not motion-ready: connect the real robot, verify TCP/base workpiece, align and verify the selected plane, then enable Cartesian motion')
             if request.get('plane_signature') != snapshot['plane_signature']:
                 raise ValueError('Selected workpiece plane changed since camera calibration; recalibrate or select the matching plane')
+            if 'target_plane_xyz' in request:
+                target_plane = [float(value) for value in request['target_plane_xyz']]
+                if len(target_plane) != 3 or not all(map(math.isfinite, target_plane)):
+                    raise ValueError('Absolute workpiece-plane target must contain three finite XYZ values')
+                distance = math.dist(snapshot['plane_xyz'], target_plane)
+                if distance < .05 or distance > 100.:
+                    raise ValueError(f'Yaw pivot target distance {distance:.2f} mm is outside the single-move limit (0.05–100 mm); reposition closer and retry')
+                plane = self.current_plane()
+                target = plane.to_base(target_plane) if self.motion_frame.currentIndex() == 1 else target_plane
+                if not self.send_move(target, jog=False):
+                    raise ValueError('FR3 Studio did not accept the yaw-pivot move; check plane bounds and whether another command is running')
+                future.set_result(dict(accepted=True, message='Move to first XY capture accepted by FR3 Studio',
+                                       target_plane_xyz=target_plane))
+                return
             dx, dy, dz = (float(request.get(key, 0.)) for key in ('dx_mm', 'dy_mm', 'dz_mm'))
             if not all(map(math.isfinite, (dx, dy, dz))):
                 raise ValueError('Relative move must be finite')

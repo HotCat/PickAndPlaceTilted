@@ -32,6 +32,12 @@ workpiece +Z; spread the three yaw values across at least 25° (about −20°, 0
 +20° or wider). These views estimate the image location of the TCP yaw axis and
 its pixel orbit basis.
 
+After collecting the nine XY views, use **Move to first XY capture (yaw pivot)**
+to have FR3 Studio return to the saved first XYZ pose before taking yaw views.
+Review the target and confirm the straight-line move. Studio rejects targets
+outside the selected plane limits or farther than its 100 mm single-move cap;
+manually jog closer and retry when needed. The locked orientation is preserved.
+
 The application checks stage order and rejects changed plane, camera mode,
 orientation, TCP pivot or calibration height during capture. Delete an XY view
 to invalidate the yaw captures and collect the three yaw views again. Click
@@ -84,6 +90,9 @@ X/Y/Z 不变，只绕工件 +Z 旋转至少 25° 的总范围（建议约 −20�
 这三点用于估计 TCP 偏航旋转轴在图像中的中心及像素轨迹基向量。程序会检查采集顺序、
 平面、相机模式、姿态、旋转中心位置和标定高度。删除任意 XY 点后，原三点偏航数据会
 一并删除，需要重新采集。完整采集 12 点后拟合并检查残差、旋转轴中心及保存的工件 Z。
+采集完九个 XY 点后，可点击 **Move to first XY capture (yaw pivot)**，由 FR3 Studio 返回
+保存的首个 XYZ 点，再进行三个偏航点采集。程序会显示目标并要求确认；超出工件平面
+限位或单次 100 mm 距离限制时会拒绝，请先手动点动靠近后重试，并保持锁定姿态。
 旧版仿射配置不迁移，请按新流程重新采集。
 
 实时窗口会显示当前工件 Z 和标定时保存的 Z。两者差值超过可调容差（默认 0.5 mm）时，

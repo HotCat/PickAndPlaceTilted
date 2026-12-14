@@ -60,3 +60,28 @@ class RobotStudioLink:
         if not result.get('accepted'):
             raise RuntimeError(result.get('error', 'FR3 Studio rejected the move'))
         return result
+
+    def move_to_plane(self, state, target_xyz):
+        """Ask FR3 Studio to execute a reviewed absolute workpiece-plane target."""
+        target_xyz = [float(value) for value in target_xyz]
+        if len(target_xyz) != 3:
+            raise ValueError('Plane target must contain X, Y and Z')
+        descriptor = self.descriptor()
+        request_data = json.dumps(dict(token=descriptor['token'],
+            plane_signature=state['plane_signature'], target_plane_xyz=target_xyz)).encode()
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{int(descriptor['port'])}/v1/plane-move",
+            data=request_data, headers={'Content-Type': 'application/json'}, method='POST')
+        try:
+            with urllib.request.urlopen(request, timeout=4.) as response:
+                result = json.loads(response.read(65536))
+        except urllib.error.HTTPError as exc:
+            try:
+                result = json.loads(exc.read(65536))
+            except Exception:
+                raise RuntimeError(f'FR3 Studio rejected the plane move (HTTP {exc.code})') from exc
+        except (OSError, urllib.error.URLError) as exc:
+            raise RuntimeError(f'FR3 Studio did not accept the plane move: {exc}') from exc
+        if not result.get('accepted'):
+            raise RuntimeError(result.get('error', 'FR3 Studio rejected the plane move'))
+        return result

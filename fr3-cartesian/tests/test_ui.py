@@ -138,6 +138,48 @@ def test_camera_bridge_rechecks_saved_workpiece_z_before_move(tmp_path, monkeypa
         app.processEvents()
 
 
+def test_camera_bridge_accepts_bounded_move_to_first_xy_pose(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from fr3_cartesian.worker import Session
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'camera-pivot.ini'), QSettings.IniFormat), backend='simulator')
+    sent = []
+    try:
+        plane = Plane.teach('camera-pivot', [[0, 0, 0], [100, 0, 0], [0, 100, 0]])
+        window.current_plane = lambda: plane
+        window.connected = True
+        window.client.simulation = False
+        window.state = Session().read()
+        window.state.update(tcp=[20., 20., 40., 0., 0., 0.], safe=True, errors=[0, 0], enabled=True,
+                            stopped=True, program_stopped=True, mode=1, user=0, tool=1)
+        window.state_time = time.monotonic()
+        window.tool_applied = True
+        window.orientation = [0., 0., 0.]
+        window.axes_verified.setChecked(True)
+        window.arm.blockSignals(True); window.arm.setChecked(True); window.arm.blockSignals(False)
+        window.camera_unfocused_motion.setChecked(True)
+        monkeypatch.setattr(window, 'isActiveWindow', lambda: False)
+        monkeypatch.setattr(window, 'send_move', lambda *args, **kwargs: sent.append((args, kwargs)) or True)
+        snapshot = window.robot_link_snapshot()
+        future = Future()
+        target = [25., 30., 40.]
+        window.camera_link_move_requested({'plane_signature': snapshot['plane_signature'],
+                                           'target_plane_xyz': target}, future)
+        assert future.result()['accepted'] is True
+        assert sent == [((target,), {'jog': False})]
+
+        far = Future()
+        window.camera_link_move_requested({'plane_signature': snapshot['plane_signature'],
+                                           'target_plane_xyz': [150., 20., 40.]}, far)
+        assert far.result()['accepted'] is False
+        assert '100 mm' in far.result()['error']
+        assert len(sent) == 1
+    finally:
+        window.connected = False
+        window.close()
+        app.processEvents()
+
+
 def test_auto_plane_alignment_sends_in_place_rotation_and_locks_confirmed_orientation(tmp_path, monkeypatch):
     from fr3_cartesian.geometry import rotation, perpendicular_tool_orientation
     from fr3_cartesian.worker import Session
