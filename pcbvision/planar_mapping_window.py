@@ -153,7 +153,8 @@ class PlanarMappingWindow(QDialog):
         self.capture_yaw = QPushButton('Capture yaw rotation (0/3) / 采集偏航点')
         self.capture_xy.clicked.connect(lambda: self.capture_view('xy'))
         self.capture_yaw.clicked.connect(lambda: self.capture_view('yaw'))
-        self.delete = QPushButton('Delete selected view / 删除视图')
+        self.delete = QPushButton('Delete selected calibration view / 删除选中的标定视图')
+        self.delete.setEnabled(False)
         self.fit_button = QPushButton('Fit 12-pose calibration / 拟合 12 点标定')
         self.save_button = QPushButton('Save profile / 保存配置')
         self.load_button = QPushButton('Load profile… / 加载配置')
@@ -164,6 +165,10 @@ class PlanarMappingWindow(QDialog):
         self.view = FiducialView()
         self.view.pixel_clicked.connect(self.select_pixel)
         self.views = QListWidget()
+        self.views.setSelectionMode(QListWidget.SingleSelection)
+        self.views.currentRowChanged.connect(lambda row: self.delete.setEnabled(row >= 0))
+        self.views.setToolTip('Select a captured row, then use Delete selected calibration view or press Delete.')
+        self.views.itemSelectionChanged.connect(self._update_delete_button)
         self.status = QLabel('Connect FR3 Studio, select and verify the calibrated workpiece plane, enable Cartesian motion, then collect at least six views.')
         self.status.setWordWrap(True)
         self.state_label = QLabel('FR3 link: checking…')
@@ -193,9 +198,9 @@ class PlanarMappingWindow(QDialog):
         form.addRow(self.intrinsics_button)
         form.addRow('Undistortion / 去畸变', self.intrinsics_label)
         controls = QGridLayout()
-        for i, widget in enumerate((self.capture_xy, self.capture_yaw, self.delete, self.fit_button, self.save_button, self.load_button)):
+        for i, widget in enumerate((self.capture_xy, self.capture_yaw, self.fit_button, self.save_button, self.load_button)):
             controls.addWidget(widget, i//2, i%2)
-        left = QVBoxLayout(); left.addLayout(form); left.addLayout(controls); left.addWidget(QLabel('Calibration views (9 XY + 3 yaw) / 标定视图')); left.addWidget(self.views, 1)
+        left = QVBoxLayout(); left.addLayout(form); left.addLayout(controls); left.addWidget(QLabel('Calibration views (9 XY + 3 yaw) / 标定视图')); left.addWidget(self.views, 1); left.addWidget(self.delete)
         left.addWidget(self.fit_label); left.addWidget(self.state_label)
         right = QVBoxLayout(); right.addWidget(self.view, 1); right.addWidget(self.target_label); right.addWidget(self.z_status); right.addWidget(self.z_tolerance); right.addWidget(self.move_cap); right.addWidget(self.move_button); right.addWidget(self.rotate_button); right.addWidget(self.restore_z_button); right.addWidget(self.status)
         body = QHBoxLayout(); body.addLayout(left, 0); body.addLayout(right, 1)
@@ -497,9 +502,23 @@ class PlanarMappingWindow(QDialog):
         dot = float(np.clip(np.dot(z_axis(first_rpy), z_axis(second_rpy)), -1., 1.))
         return float(np.degrees(np.arccos(dot)))
 
+    def _update_delete_button(self, *_args):
+        selected = self.views.currentRow() >= 0
+        self.delete.setEnabled(selected)
+        self.delete.setToolTip('Delete the selected calibration capture. Removing an XY capture also clears the dependent yaw captures.'
+                               if selected else 'Select a calibration view above to enable deletion.')
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Delete and self.views.currentRow() >= 0:
+            self.delete_view()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def delete_view(self):
         index = self.views.currentRow()
-        if not 0 <= index < len(self.samples): return
+        if not 0 <= index < len(self.samples):
+            return
         removed = [self.samples.pop(index)]
         # Rotation-center captures depend on the translation fit. If any of
         # its nine XY observations changes, require a fresh three-point yaw set.
@@ -512,6 +531,7 @@ class PlanarMappingWindow(QDialog):
         self.views.clear()
         for i, sample in enumerate(self.samples, 1):
             self.views.addItem(f"{i} · {sample.capture_kind.upper()} · pixel ({sample.fiducial_px[0]:.1f}, {sample.fiducial_px[1]:.1f}) → plane ({sample.robot_xy_mm[0]:.2f}, {sample.robot_xy_mm[1]:.2f}, {sample.robot_z_mm:.2f}) yaw {sample.plane_yaw_deg:.1f}°")
+        self.views.setCurrentRow(min(index, self.views.count()-1))
         self.fit = None; self.calibration = None; self.view.rotation_center = None; self.view.update()
         self.fit_label.setText(f'{sum(s.capture_kind == "xy" for s in self.samples)}/9 XY + {sum(s.capture_kind == "yaw" for s in self.samples)}/3 yaw views captured.')
         self.refresh_robot_state()

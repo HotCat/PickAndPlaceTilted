@@ -455,6 +455,45 @@ class CameraWindowTests(unittest.TestCase):
         finally:
             dialog.close()
 
+    def test_planar_calibration_views_can_be_selected_and_deleted(self):
+        import tempfile
+        from pathlib import Path
+        from pcbvision.planar_affine import PlanarSample
+        from pcbvision.planar_mapping_window import PlanarMappingWindow
+
+        class UnavailableLink:
+            def state(self):
+                raise RuntimeError('test bridge is intentionally absent')
+
+        dialog = PlanarMappingWindow(self.window, link=UnavailableLink())
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                xy_path = root/'xy.png'
+                yaw_path = root/'yaw.png'
+                other_path = root/'other-xy.png'
+                for path in (xy_path, yaw_path, other_path):
+                    path.write_bytes(b'test')
+                dialog.samples = [
+                    PlanarSample(str(xy_path), [10., 20.], [0., 0.], [0., 0., 0.], 10., 0., 'xy'),
+                    PlanarSample(str(other_path), [30., 40.], [10., 0.], [0., 0., 0.], 10., 0., 'xy'),
+                    PlanarSample(str(yaw_path), [25., 35.], [0., 0.], [0., 0., 20.], 10., 20., 'yaw'),
+                ]
+                for index, sample in enumerate(dialog.samples, 1):
+                    dialog.views.addItem(f'{index} · {sample.capture_kind.upper()}')
+                self.assertFalse(dialog.delete.isEnabled())
+                dialog.views.setCurrentRow(0)
+                self.assertTrue(dialog.delete.isEnabled())
+                dialog.delete.click()
+                self.assertEqual([sample.capture_kind for sample in dialog.samples], ['xy'])
+                self.assertTrue(other_path.exists())
+                self.assertFalse(xy_path.exists())
+                self.assertFalse(yaw_path.exists())
+                self.assertEqual(dialog.views.count(), 1)
+                self.assertTrue(dialog.delete.isEnabled())
+        finally:
+            dialog.close()
+
 
 if __name__ == "__main__":
     unittest.main()
