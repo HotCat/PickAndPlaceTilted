@@ -270,6 +270,7 @@ class CameraWindowTests(unittest.TestCase):
                 self.snapshot_ready = None
                 self.probe_pose_ready = type('Signal', (), {'connect': lambda *_: None})()
                 self.sift_reference_ready = type('Signal', (), {'connect': lambda *_: None})()
+                self.closed = type('Signal', (), {'connect': lambda *_: None})()
                 self.destroyed = type('Signal', (), {'connect': lambda *_: None})()
             def setWindowTitle(self, *_): pass
             def load_camera_frame(self, *_): pass
@@ -287,6 +288,60 @@ class CameraWindowTests(unittest.TestCase):
         self.assertEqual(factory.call_args.kwargs['initial_layer'], self.window.pcb_layer_combo.currentText() or 'KEEPOUTLAYER')
         self.assertIn('at least two CAD probe-pad centers', self.window.pcb_anchor_info.text())
         self.window._clear_anchor_editor(self.window._anchor_editor_image)
+
+    def test_resume_live_preview_enabled_after_editor_closes_without_overlay(self):
+        self.open_camera()
+        class FakeSignal:
+            def __init__(self): self.slots = []
+            def connect(self, slot): self.slots.append(slot)
+            def emit(self, *args):
+                for slot in list(self.slots): slot(*args)
+
+        class Editor:
+            def __init__(self, *_args, **_kwargs):
+                self.snapshot_callback = None
+                self.closed = FakeSignal()
+                self.destroyed = FakeSignal()
+                self.probe_pose_ready = FakeSignal()
+                self.sift_reference_ready = FakeSignal()
+            def load_camera_frame(self, _frame): pass
+            def setWindowTitle(self, *_): pass
+            def show(self): pass
+            def raise_(self): pass
+            def activateWindow(self): pass
+
+        self.window._pcb_dxf_path = '/tmp/test-board.dxf'
+        editor = Editor()
+        self.window.live_button.click()
+        self.wait_until(lambda: self.window._is_live and not self.window._busy)
+        with patch('tools.select_pcb_holes.HoleSelector', return_value=editor) as factory:
+            self.window._open_anchor_editor()
+        editor.snapshot_callback = factory.call_args.kwargs['snapshot_callback']
+        self.assertFalse(self.window.pcb_resume_button.isEnabled())
+
+        # Registration snapshots intentionally leave acquisition stopped.
+        editor.snapshot_callback()
+        self.wait_until(lambda: not self.window._is_live and not self.window._busy)
+        self.assertFalse(self.window.pcb_resume_button.isEnabled())
+
+        # Closing hides the editor; it does not have to destroy the QObject.
+        # The explicit close signal keeps the action available for the paused
+        # registration image and the main-window Resume action starts streaming.
+        editor.closed.emit()
+        self.assertIsNone(self.window._anchor_editor_image)
+        self.assertTrue(self.window.pcb_resume_button.isEnabled())
+        self.assertIsNone(self.window._pcb_overlay_frame)
+
+        self.window.pcb_resume_button.click()
+        self.wait_until(lambda: self.window._is_live and not self.window._busy)
+        self.assertFalse(self.window.pcb_resume_button.isEnabled())
+
+    def test_probe_registration_close_signal_fires_when_qt_hides_window(self):
+        editor = HoleSelector()
+        closed = []
+        editor.closed.connect(lambda: closed.append(True))
+        editor.close()
+        self.assertEqual(closed, [True])
 
     def test_live_sliders_coalesce_edits_without_stopping_preview_or_resetting_drag(self):
         self.open_camera()

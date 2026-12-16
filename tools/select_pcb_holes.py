@@ -305,6 +305,7 @@ class CameraImageCanvas(QWidget):
 
 
 class HoleSelector(QMainWindow):
+    closed = Signal()
     probe_pose_ready = Signal(object)
     sift_reference_ready = Signal(object)
 
@@ -569,6 +570,10 @@ class HoleSelector(QMainWindow):
             self.camera_window.close()
             return
         event.accept()
+        # A Qt top-level window can be hidden by close() without being
+        # destroyed. Notify owners from the close lifecycle itself so they do
+        # not have to rely on QObject.destroyed (which may never fire).
+        self.closed.emit()
 
     def load_path(self, path, layer="KEEPOUTLAYER"):
         try:

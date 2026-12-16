@@ -171,6 +171,24 @@ class CameraWorker(QThread):
                                 raise RuntimeError("Snapshot returned no image")
                             self.snapshot_ready.emit(frame.copy())
                             self.message.emit(f"Snapshot sent to registration: {frame.shape[1]} × {frame.shape[0]}")
+                        elif command == "registration_snapshot":
+                            # Registration is a deliberate still-image workflow:
+                            # capture one fresh native frame and leave acquisition
+                            # paused so the operator can review it, then resume
+                            # explicitly from the main preview window.
+                            camera.stop_live()
+                            live = False
+                            try:
+                                frame = camera.snapshot()
+                                if frame is None:
+                                    raise RuntimeError("Snapshot returned no image")
+                            finally:
+                                camera.stop_live()
+                            self.snapshot_ready.emit(frame.copy())
+                            self.message.emit(
+                                f"Registration frame captured; live preview paused: "
+                                f"{frame.shape[1]} × {frame.shape[0]}"
+                            )
                         elif command == 'calibration_frame':
                             # Always acquire a fresh native image on the SDK
                             # thread, never a resized/painted GUI preview.
@@ -601,6 +619,14 @@ class CameraWindow(QWidget):
             raise RuntimeError('Wait for the current camera operation to finish')
         self._submit('snapshot')
 
+    def capture_registration_snapshot(self):
+        """Capture a registration frame and keep the live preview paused."""
+        if not self._is_open:
+            raise RuntimeError('Open the camera before capturing a registration frame')
+        if self._busy:
+            raise RuntimeError('Wait for the current camera operation to finish')
+        self._submit('registration_snapshot')
+
     @Slot()
     def _command_done(self):
         self._busy = False
@@ -813,7 +839,7 @@ class CameraWindow(QWidget):
             from tools.select_pcb_holes import HoleSelector
             if self._anchor_editor_image is not None:
                 self._anchor_editor_image.close()
-            editor = HoleSelector(str(self._pcb_dxf_path), snapshot_callback=self.capture_snapshot,
+            editor = HoleSelector(str(self._pcb_dxf_path), snapshot_callback=self.capture_registration_snapshot,
                                   intrinsics=self._pcb_intrinsics,
                                   initial_layer=self.pcb_layer_combo.currentText() or 'KEEPOUTLAYER')
             editor.setWindowTitle('PCB probe-pad registration / PCB 探针焊盘配准')
@@ -828,11 +854,16 @@ class CameraWindow(QWidget):
             editor.probe_pose_ready.connect(self._pcb_probe_registration_succeeded)
             editor.sift_reference_ready.connect(self._set_pcb_sift_reference)
             self.snapshot_ready.connect(editor.load_camera_frame)
+            # HoleSelector remains reusable after close, so QObject.destroyed
+            # is not guaranteed to fire. Its explicit close signal tracks the
+            # user-visible lifecycle and restores the main preview controls.
+            editor.closed.connect(lambda: self._clear_anchor_editor(editor))
             editor.destroyed.connect(lambda *_: self._clear_anchor_editor(editor))
             editor.show()
             editor.raise_()
             editor.activateWindow()
             self._anchor_editor_image = editor
+            self._update_controls()
             self.pcb_anchor_info.setText(
                 'Editor open: pair at least two CAD probe-pad centers with centers in the captured image, then register. '
                 '/ 编辑器已打开：至少匹配两个 CAD 探针焊盘与图像中心，然后执行配准。'
@@ -867,12 +898,20 @@ class CameraWindow(QWidget):
         self._pcb_sift_reference = reference
 
     def _clear_anchor_editor(self, editor):
+        # The explicit close signal and QObject.destroyed are both connected
+        # as lifecycle safeguards. Ignore the second notification instead of
+        # disconnecting the same bound slot twice (PySide reports a warning).
+        if self._anchor_editor_image is not editor:
+            return
         try:
             self.snapshot_ready.disconnect(editor.load_camera_frame)
         except (TypeError, RuntimeError):
             pass
-        if self._anchor_editor_image is editor:
-            self._anchor_editor_image = None
+        self._anchor_editor_image = None
+        # Closing the separate editor leaves acquisition paused after its
+        # snapshot. Recompute the main-window actions immediately so the
+        # operator can resume preview without changing camera settings.
+        self._update_controls()
 
     def _set_pcb_intrinsics(self, path):
         from .planar_affine import CameraIntrinsics
@@ -990,9 +1029,17 @@ class CameraWindow(QWidget):
             QTimer.singleShot(0, self.close)
 
     def _resume_pcb_preview(self):
+        if not self._is_open:
+            self._message('Open the camera before resuming live preview')
+            return
+        if self._busy:
+            return
         self._pcb_overlay_frame = None
-        self._update_controls()
-        self._message('Live preview resumed')
+        if not self._is_live:
+            self._submit('start')
+        else:
+            self._update_controls()
+            self._message('Live preview resumed')
 
     def capture_intrinsic_frame(self):
         if self._busy or not self._is_open or not self._opened_device:
@@ -1041,7 +1088,9 @@ class CameraWindow(QWidget):
         self.pcb_estimate_button.setEnabled(bool(enabled and self._is_open and self._pcb_board is not None
                                                 and self._pcb_intrinsics is not None and not self._pcb_pose_pending
                                                 and self._pcb_pose_job is None))
-        self.pcb_resume_button.setEnabled(self._pcb_overlay_frame is not None)
+        self.pcb_resume_button.setEnabled(
+            enabled and self._is_open and not self._is_live and self._anchor_editor_image is None
+        )
         if self.intrinsic_window is not None:
             self.intrinsic_window.update_capture_available(enabled and self._is_open)
         self.live_button.setText("Stop live view" if self._is_live else "Start live view")
