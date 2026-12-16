@@ -243,6 +243,15 @@ class SelectorInteractionTests(unittest.TestCase):
         self.assertTrue(all(anchor["clicked_image_px"] is None for anchor in self.window.extra_anchors))
         self.assertIn("Load the matching SIFT reference", self.window.selection_help.text())
 
+    def test_probe_recipe_schema_wins_when_legacy_fixture_holes_are_also_selected(self):
+        self.assign_all()
+        self.stage_probe(2)
+        self.stage_probe(4)
+        recipe = self.window.anchor_recipe_data()
+        self.assertEqual(recipe["schema"], "pcbvision.probe_anchors.v1")
+        self.assertEqual(len(recipe["anchors"]), 4)  # editor round-trip, not used by pose fitting
+        self.assertEqual(len(recipe["probe_anchors"]), 2)
+
     def test_loading_sift_reference_restores_template_seed(self):
         reference = type("Reference", (), {
             "points": np.zeros((20, 2)),

@@ -100,6 +100,7 @@ class CameraWorker(QThread):
     calibration_frame_ready = Signal(object)
     tuning_done = Signal(object)
     profile_finished = Signal(object)
+    production_profile_loaded = Signal(object)
     message = Signal(str)
     command_done = Signal()
 
@@ -198,6 +199,32 @@ class CameraWorker(QThread):
                             metadata = dict(value, parameters=camera.parameters())
                             self.calibration_frame_ready.emit({'frame': frame.copy(), 'metadata': metadata})
                             self.message.emit(f'Intrinsic sample captured: {frame.shape[1]} × {frame.shape[0]} (native pixels)')
+                        elif command == 'production_profile_load':
+                            # Validate the bundled camera recipe against live SDK
+                            # capabilities before changing exposure, mirrors, or
+                            # resolution. Restore the former stream state even if
+                            # an SDK write fails, then verify actual readback.
+                            from .camera_profiles import ProfileStore
+                            from .production_profiles import ProductionProfileStore
+                            if not camera.is_open:
+                                raise RuntimeError('Open the camera before activating a production profile')
+                            ProductionProfileStore().validate(value)
+                            camera_store = ProfileStore(value['camera']['backend'], value['camera']['serial'])
+                            before = camera.parameters()
+                            values = camera_store.values_for_camera(
+                                value['camera_settings'], before, camera.resolution)
+                            resume = live
+                            try:
+                                camera.stop_live()
+                                camera.apply_parameters(values)
+                            finally:
+                                parameters = camera.parameters()
+                                self.parameters_ready.emit(parameters)
+                                if resume:
+                                    camera.start_live()
+                            camera_store.verify_applied(value['camera_settings'], parameters, camera.resolution)
+                            self.production_profile_loaded.emit(value)
+                            self.message.emit(f"Production profile ready: {value['name']}")
                         elif command == "parameters":
                             self.parameters_ready.emit(camera.parameters())
                             self.message.emit("Read current camera parameters")
@@ -290,18 +317,24 @@ class PcbPoseJob(QThread):
     succeeded = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, frame, board, intrinsics, reference=None, parent=None):
+    def __init__(self, frame, board, intrinsics, reference=None, parent=None, anchor_recipe=None):
         super().__init__(parent)
         self.frame = frame
         self.board = board
         self.intrinsics = intrinsics
         self.reference = reference
+        self.anchor_recipe = anchor_recipe
 
     def run(self):
         try:
-            from .pose_estimation import draw_pose_overlay, estimate_pcb_pose
-            result = estimate_pcb_pose(self.frame, self.board, self.intrinsics, self.reference)
-            result['overlay'] = draw_pose_overlay(result['image'], self.board, result)
+            if self.anchor_recipe is not None:
+                from .probe_registration import estimate_probe_pose
+                result = estimate_probe_pose(self.frame, self.board, self.intrinsics,
+                                             self.reference, self.anchor_recipe)
+            else:
+                from .pose_estimation import draw_pose_overlay, estimate_pcb_pose
+                result = estimate_pcb_pose(self.frame, self.board, self.intrinsics, self.reference)
+                result['overlay'] = draw_pose_overlay(result['image'], self.board, result)
             self.succeeded.emit(result)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -340,6 +373,13 @@ class CameraWindow(QWidget):
         self._pcb_intrinsics = None
         self._pcb_sift_reference = None
         self._pcb_sift_path = ''
+        self._pcb_anchor_recipe = None
+        self._planar_profile_path = ''
+        self._planar_profile_data = None
+        self._active_production_profile = ''
+        self._profile_assets = {}
+        self._activate_profile_after_open = False
+        self._start_live_after_profile = False
         self._anchor_editor_image = None
         self._pcb_pose_pending = False
         self._pcb_pose_job = None
@@ -375,8 +415,32 @@ class CameraWindow(QWidget):
         self.planar_button = QPushButton('Planar XY calibration / 平面 XY 标定…')
         self.planar_button.clicked.connect(self.open_planar_mapping)
         self.planar_window = None
-        self.pcb_group = QGroupBox('PCB CAD pose / PCB CAD 位姿')
+        self.production_profile_group = QGroupBox('Production profile / 生产配置')
+        production_form = QVBoxLayout(self.production_profile_group)
+        self.production_profile_combo = QComboBox()
+        self.production_profile_combo.setPlaceholderText('Select production profile / 选择生产配置')
+        self.production_profile_combo.setToolTip('Selecting a profile loads its camera recipe and PCB assets into memory')
+        self.production_profile_combo.currentIndexChanged.connect(self._activate_production_profile)
+        profile_actions = QHBoxLayout()
+        self.production_save_button = QPushButton('Save profile / 保存配置')
+        self.production_save_as_button = QPushButton('Save as… / 另存为…')
+        # QPushButton.clicked carries a bool; don't let it become the optional
+        # profile-name argument in _save_production_profile(False).
+        self.production_save_button.clicked.connect(lambda: self._save_production_profile())
+        self.production_save_as_button.clicked.connect(lambda: self._save_production_profile_as())
+        profile_actions.addWidget(self.production_save_button)
+        profile_actions.addWidget(self.production_save_as_button)
+        self.production_profile_info = QLabel('Create a production profile to bundle camera and PCB setup / 创建生产配置以打包相机与PCB设置')
+        self.production_profile_info.setWordWrap(True)
+        self.planar_profile_button = QPushButton('Add planar calibration… / 添加平面标定…')
+        self.planar_profile_button.clicked.connect(self._choose_planar_profile)
+        production_form.addWidget(QLabel('Production profile / 生产配置'))
+        production_form.addWidget(self.production_profile_combo)
+        production_form.addLayout(profile_actions)
+        production_form.addWidget(self.production_profile_info)
+        self.pcb_group = QGroupBox('Profile setup / 配置标定')
         pcb_form = QVBoxLayout(self.pcb_group)
+        pcb_form.addWidget(self.planar_profile_button)
         self.pcb_cad_button = QPushButton('Open PCB CAD (DXF)… / 打开 PCB CAD (DXF)…')
         self.pcb_cad_button.clicked.connect(self._choose_pcb_cad)
         self.pcb_cad_info = QLabel('Load a closed PCB outline DXF / 载入闭合的 PCB 外形 DXF')
@@ -421,16 +485,21 @@ class CameraWindow(QWidget):
         # its implementation for existing tests/diagnostics, but expose only
         # the manually matched probe-pad path in the operator UI.
         self.pcb_estimate_button.hide()
+        self.pcb_evaluate_button = QPushButton('Evaluate PCB registration / 评估 PCB 配准')
+        self.pcb_evaluate_button.setToolTip('Capture a fresh frame and run the selected profile’s probe-pad/SIFT recipe')
+        self.pcb_evaluate_button.clicked.connect(self._request_profile_registration)
+        production_form.addWidget(self.pcb_evaluate_button)
         self.pcb_resume_button = QPushButton('Resume live preview / 恢复实时预览')
         self.pcb_resume_button.clicked.connect(self._resume_pcb_preview)
         self.pcb_result = QLabel('Center: — · Rotation: —')
         self.pcb_result.setWordWrap(True)
         self.pcb_result.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        production_form.addWidget(self.pcb_resume_button)
+        production_form.addWidget(self.pcb_result)
         for widget in (self.pcb_cad_button, self.pcb_cad_info, self.pcb_advanced_toggle, self.pcb_advanced_group,
                        self.pcb_intrinsics_button, self.pcb_intrinsics_info,
                        self.pcb_sift_button, self.pcb_sift_info,
-                       self.pcb_anchor_editor_button, self.pcb_anchor_info,
-                       self.pcb_resume_button, self.pcb_result):
+                       self.pcb_anchor_editor_button, self.pcb_anchor_info):
             pcb_form.addWidget(widget)
         self.pcb_group.setToolTip(
             'Probe-pad registration uses manually matched CAD/image centers. The automatic estimate button still uses '
@@ -481,6 +550,12 @@ class CameraWindow(QWidget):
         self.profile_info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.profile_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow(self.profile_info)
+        # Camera-only parameter profiles are retained on disk for compatibility,
+        # but production operators use the single bundled profile above.
+        for widget in (self.profile_combo, self.profile_load_button,
+                       self.profile_save_button, self.profile_save_as_button,
+                       self.profile_info):
+            form.setRowVisible(widget, False)
         self.auto_exposure = QCheckBox("Auto exposure")
         self.auto_exposure.toggled.connect(self._auto_exposure_changed)
         form.addRow(self.auto_exposure)
@@ -531,8 +606,18 @@ class CameraWindow(QWidget):
             sidebar.addWidget(button)
         sidebar.addWidget(self.intrinsic_button)
         sidebar.addWidget(self.planar_button)
-        sidebar.addWidget(self.pcb_group)
-        sidebar.addWidget(self.parameters_group)
+        sidebar.addWidget(self.production_profile_group)
+        self.profile_setup_toggle = QPushButton('Profile setup and camera parameters… / 配置标定与相机参数…')
+        self.profile_setup_toggle.setCheckable(True)
+        self.profile_setup_panel = QWidget()
+        setup_layout = QVBoxLayout(self.profile_setup_panel)
+        setup_layout.setContentsMargins(0, 0, 0, 0)
+        setup_layout.addWidget(self.pcb_group)
+        setup_layout.addWidget(self.parameters_group)
+        self.profile_setup_panel.setVisible(False)
+        self.profile_setup_toggle.toggled.connect(self.profile_setup_panel.setVisible)
+        sidebar.addWidget(self.profile_setup_toggle)
+        sidebar.addWidget(self.profile_setup_panel)
         sidebar.addWidget(self.crosshair)
         hint = QLabel(
             "Align the fiducial with the crosshair / 十字线对准标记。"
@@ -573,6 +658,7 @@ class CameraWindow(QWidget):
         self.worker.calibration_frame_ready.connect(self._deliver_calibration_frame)
         self.worker.tuning_done.connect(self._tuning_done)
         self.worker.profile_finished.connect(self._profile_finished)
+        self.worker.production_profile_loaded.connect(self._production_profile_loaded)
         self.worker.message.connect(self._message)
         self.worker.command_done.connect(self._command_done)
         self.worker.finished.connect(self._finish_close)
@@ -636,34 +722,72 @@ class CameraWindow(QWidget):
         if self._profile_pending is not None:
             self._advance_profile_operation()
             return
+        if self._start_live_after_profile and self._is_open and not self._is_live:
+            self._start_live_after_profile = False
+            self._submit('start')
+            return
+        if self._activate_profile_after_open:
+            self._activate_profile_after_open = False
+            if self._is_open:
+                # Resolve on every successful open instead of relying on
+                # launcher/manual UI stage state. A disconnect/reopen follows
+                # this same path, and list selection alone never counts as
+                # activation.
+                self._refresh_production_profiles()
+                selected = self._preferred_production_profile()
+                index = self.production_profile_combo.findText(selected) if selected else -1
+                if index >= 0:
+                    self.production_profile_combo.setCurrentIndex(index)
+                    self._activate_production_profile(index)
+                    return
         if self._is_open and self._pending_tunes:
             self._tune_timer.start()
         if self._startup_stage == 'scan':
-            self._startup_stage = None
             if not self._devices_received:
                 return  # Preserve the SDK scan error instead of hiding it.
             if 0 <= self.device_combo.currentIndex() < len(self._devices):
                 self._startup_stage = 'open'
                 self._open_camera()
             else:
+                self._startup_stage = None
                 self._message(f"Camera {self.device_serial or '(unique device)'} not selected. Find cameras and select one manually. / 未找到指定相机，请手动选择。")
         elif self._startup_stage == 'open':
             if self._is_open:
-                if self.startup_profile and self.profile_combo.findText(self.startup_profile) >= 0:
-                    self.profile_combo.setCurrentIndex(self.profile_combo.findText(self.startup_profile))
-                    self._startup_stage = 'profile'
-                    self._start_profile_operation('profile_load', self.startup_profile)
+                selected = self._preferred_production_profile()
+                index = self.production_profile_combo.findText(selected) if selected else -1
+                if index >= 0:
+                    self.production_profile_combo.setCurrentIndex(index)
+                    self._activate_production_profile(index)
+                elif self.startup_profile:
+                    # Older launcher configurations used --profile for a
+                    # camera-only parameter profile. Keep that entry point
+                    # working while preferring the new bundled production
+                    # profile whenever a matching name exists.
+                    try:
+                        self._production_store().load(self.startup_profile)
+                    except Exception:
+                        self._startup_stage = None
+                        self._start_live_after_profile = True
+                        self._start_profile_operation('profile_load', self.startup_profile)
+                        return
+                    self._startup_stage = None
+                    self._submit('start')
                 else:
-                    if self.startup_profile:
-                        self._message(f'Camera profile not found: {self.startup_profile}; using camera defaults')
                     self._startup_stage = None
                     self._submit('start')
             else:
                 self._startup_stage = None
-        elif self._startup_stage == 'profile':
+        elif self._startup_stage == 'manual_open':
             self._startup_stage = None
             if self._is_open:
-                self._submit('start')
+                # The operator may open the camera manually after launch.
+                # A profile selected while the camera was closed cannot be
+                # applied from currentIndexChanged, so activate it now.
+                selected = self._preferred_production_profile()
+                index = self.production_profile_combo.findText(selected) if selected else -1
+                if index >= 0:
+                    self.production_profile_combo.setCurrentIndex(index)
+                    self._activate_production_profile(index)
 
     @Slot(str)
     def _message(self, text):
@@ -691,6 +815,9 @@ class CameraWindow(QWidget):
         index = self.device_combo.currentIndex()
         if 0 <= index < len(self._devices):
             self._opened_device = self._devices[index]
+            self._activate_profile_after_open = True
+            if self._startup_stage is None:
+                self._startup_stage = 'manual_open'
             self._submit("open", self._devices[index]["dev_info"])
 
     def open_intrinsics(self):
@@ -706,14 +833,29 @@ class CameraWindow(QWidget):
     def open_planar_mapping(self):
         if self.planar_window is None:
             from .planar_mapping_window import PlanarMappingWindow
-            self.planar_window = PlanarMappingWindow(self)
+            profile_directory = (self._production_store().directory(self._active_production_profile)
+                                 if self._active_production_profile else None)
+            profile_path = self._planar_profile_path or None
+            self.planar_window = PlanarMappingWindow(
+                self, profile_directory=profile_directory, profile_path=profile_path)
             self.planar_window.finished.connect(self._planar_mapping_closed)
+            self.planar_window.profile_saved.connect(self._planar_profile_saved)
         self.planar_window.show()
         self.planar_window.raise_()
         self.planar_window.activateWindow()
 
     def _planar_mapping_closed(self, *_args):
         self.planar_window = None
+
+    def _planar_profile_saved(self, path):
+        self._planar_profile_path = str(Path(path).resolve())
+        try:
+            import json
+            self._planar_profile_data = json.loads(Path(path).read_text(encoding='utf-8'))
+            self.production_profile_info.setText(
+                f'Planar camera-to-workpiece calibration saved: {Path(path).name}; save the production profile to bundle updates')
+        except Exception as exc:
+            self._message(f'Planar calibration was saved but could not be reloaded: {exc}')
 
     def _intrinsics_closed(self):
         self.intrinsic_window = None
@@ -765,6 +907,7 @@ class CameraWindow(QWidget):
             # new drawing is selected; discard any in-memory old-board match.
             self._pcb_sift_reference = None
             self._pcb_sift_path = ''
+            self._pcb_anchor_recipe = None
             self.pcb_sift_info.setText('Optional: improves identity when fixture holes are obscured / 可选：夹具孔被遮挡时提高识别稳定性')
             self._settings.setValue('pcb/dxf_path', self._pcb_dxf_path)
             self._settings.setValue('pcb/layer', layer)
@@ -851,6 +994,10 @@ class CameraWindow(QWidget):
                 editor.reference_label.setText(
                     f'SIFT reference loaded: {len(self._pcb_sift_reference.points)} PCB features'
                 )
+            if self._pcb_anchor_recipe is not None and 'anchors' in self._profile_assets:
+                # The bundle's recipe is revalidated against this editor's CAD
+                # before its probe identities are installed.
+                editor.load_anchors(self._profile_assets['anchors'])
             editor.probe_pose_ready.connect(self._pcb_probe_registration_succeeded)
             editor.sift_reference_ready.connect(self._set_pcb_sift_reference)
             self.snapshot_ready.connect(editor.load_camera_frame)
@@ -878,6 +1025,8 @@ class CameraWindow(QWidget):
             return
         if payload.get('sift_reference') is not None:
             self._pcb_sift_reference = payload['sift_reference']
+        if payload.get('anchor_recipe') is not None:
+            self._pcb_anchor_recipe = payload['anchor_recipe']
         try:
             from .pose_estimation import draw_pose_overlay, pose_from_matrix
             result = pose_from_matrix(payload['image'], self._pcb_board, payload['matrix'],
@@ -896,6 +1045,8 @@ class CameraWindow(QWidget):
     def _set_pcb_sift_reference(self, reference):
         """Keep a taught/loaded SIFT template available to the next editor session."""
         self._pcb_sift_reference = reference
+        self._pcb_sift_path = ''
+        self._update_controls()
 
     def _clear_anchor_editor(self, editor):
         # The explicit close signal and QObject.destroyed are both connected
@@ -959,10 +1110,41 @@ class CameraWindow(QWidget):
                 self._pcb_intrinsics.path, self._camera_intrinsic_identity())
             self._pcb_pose_pending = True
             self._update_controls()
-            self.capture_snapshot()
+            # Freeze acquisition on the evaluated native frame. The overlay
+            # remains stable for inspection, and Resume live preview becomes
+            # available as soon as the worker reports the paused state.
+            self.capture_registration_snapshot()
         except Exception as exc:
             self._pcb_pose_pending = False
             self._message(f'Cannot start PCB pose estimate: {exc}')
+
+    def _request_profile_registration(self):
+        """Capture and evaluate a fresh frame using the active production recipe."""
+        if not self._active_production_profile:
+            self._message('Select a production profile before evaluating PCB registration')
+            return
+        if self._pcb_board is None or self._pcb_intrinsics is None:
+            self._message('The production profile is missing PCB CAD or matching intrinsics')
+            return
+        if self._pcb_sift_reference is None or self._pcb_anchor_recipe is None:
+            self._message('The production profile is missing its SIFT reference or probe-pad recipe')
+            return
+        if not self._is_open or self._busy or self._pcb_pose_job is not None:
+            self._message('Wait for the camera to be ready before evaluating registration')
+            return
+        try:
+            from .planar_affine import CameraIntrinsics
+            self._pcb_intrinsics = CameraIntrinsics.load(
+                self._pcb_intrinsics.path, self._camera_intrinsic_identity())
+            self._pcb_pose_pending = True
+            self._update_controls()
+            # Keep the result image stable for inspection instead of allowing
+            # live acquisition to continue behind a frozen overlay.
+            self.capture_registration_snapshot()
+        except Exception as exc:
+            self._pcb_pose_pending = False
+            self._update_controls()
+            self._message(f'Cannot evaluate PCB registration: {exc}')
 
     @Slot(object)
     def _pcb_pose_snapshot(self, frame):
@@ -970,7 +1152,8 @@ class CameraWindow(QWidget):
             return
         self._pcb_pose_pending = False
         self._pcb_pose_job = PcbPoseJob(frame.copy(), self._pcb_board, self._pcb_intrinsics,
-                                        self._pcb_sift_reference, self)
+                                        self._pcb_sift_reference, self,
+                                        anchor_recipe=self._pcb_anchor_recipe)
         self._pcb_pose_job.succeeded.connect(self._pcb_pose_succeeded)
         self._pcb_pose_job.failed.connect(self._pcb_pose_failed)
         self._pcb_pose_job.finished.connect(self._pcb_pose_finished)
@@ -995,7 +1178,7 @@ class CameraWindow(QWidget):
             f"CAD +X rotation: {result['angle_deg']:+.2f}° (clockwise in image)",
             f"Scale: {result['scale_px_per_mm']:.3f} px/mm · method: {method}",
         ]
-        if method == 'manual probe-pad pairs':
+        if 'probe_pair_count' in details:
             lines.append(
                 f"Probe pairs: {details.get('probe_pair_count', 0)} · fit RMS: "
                 f"{details.get('probe_fit_rms_px', 0.):.2f} px · fixture holes not used"
@@ -1061,8 +1244,10 @@ class CameraWindow(QWidget):
             self._preview_image = QImage()
             self.preview.clear()
             self.preview.setText("Camera closed")
+            self._active_production_profile = ''
         if changed:
             self._refresh_profiles()
+            self._refresh_production_profiles()
             self._pcb_overlay_frame = None
             if opened:
                 self._restore_pcb_intrinsics()
@@ -1088,13 +1273,27 @@ class CameraWindow(QWidget):
         self.pcb_estimate_button.setEnabled(bool(enabled and self._is_open and self._pcb_board is not None
                                                 and self._pcb_intrinsics is not None and not self._pcb_pose_pending
                                                 and self._pcb_pose_job is None))
+        self.pcb_evaluate_button.setEnabled(bool(
+            enabled and self._is_open and self._pcb_board is not None and self._pcb_intrinsics is not None
+            and self._pcb_sift_reference is not None and self._pcb_anchor_recipe is not None
+            and self._anchor_editor_image is None
+            and not self._pcb_pose_pending and self._pcb_pose_job is None
+        ))
         self.pcb_resume_button.setEnabled(
-            enabled and self._is_open and not self._is_live and self._anchor_editor_image is None
+            # Registration capture deliberately pauses acquisition. Keep this
+            # recovery action available even while the registration editor is
+            # still open so the operator can return to live framing directly.
+            enabled and self._is_open and not self._is_live
         )
         if self.intrinsic_window is not None:
             self.intrinsic_window.update_capture_available(enabled and self._is_open)
         self.live_button.setText("Stop live view" if self._is_live else "Start live view")
         self._update_profile_buttons()
+        self.production_profile_combo.setEnabled(enabled and self._is_open)
+        settled = not self._tuning and not self._pending_tunes
+        self.production_save_button.setEnabled(enabled and self._is_open and settled)
+        self.production_save_as_button.setEnabled(enabled and self._is_open and settled)
+        self.planar_profile_button.setEnabled(enabled and self._is_open)
 
     def _profile_store(self):
         from .camera_profiles import ProfileStore
@@ -1132,6 +1331,229 @@ class CameraWindow(QWidget):
         self.profile_load_button.setEnabled(ready and selected)
         self.profile_save_button.setEnabled(ready and selected)
         self.profile_save_as_button.setEnabled(ready)
+
+    def _production_store(self):
+        from .production_profiles import ProductionProfileStore
+        return ProductionProfileStore()
+
+    def _preferred_production_profile(self):
+        """Resolve launch, visible and remembered names against real profiles.
+
+        The preview CLI historically defaults ``--profile`` to ``mycat``, a
+        camera-only exposure profile. It must not mask a saved production
+        recipe such as ``H89A`` merely because both concepts share the word
+        "profile".
+        """
+        names = {self.production_profile_combo.itemText(i)
+                 for i in range(self.production_profile_combo.count())}
+        for candidate in (
+                self.startup_profile,
+                self.production_profile_combo.currentText(),
+                self._settings.value('production/last_profile', '', type=str)):
+            if candidate and candidate in names:
+                return candidate
+        return next(iter(names)) if len(names) == 1 else ''
+
+    def _refresh_production_profiles(self, selected=None):
+        """Refresh the one profile selector without activating during rebuild."""
+        if not hasattr(self, 'production_profile_combo'):
+            return
+        selected = (selected or self.production_profile_combo.currentText() or
+                    self._settings.value('production/last_profile', '', type=str))
+        combo = self.production_profile_combo
+        combo.blockSignals(True)
+        combo.clear()
+        try:
+            names, errors = self._production_store().list_profiles()
+            combo.addItems(names)
+            # A single installed recipe is unambiguous, so make a fresh
+            # workstation ready without requiring an operator to re-select
+            # its only production profile after every launch. With multiple
+            # recipes, require the remembered or an explicit operator choice.
+            if not selected and len(names) == 1:
+                selected = names[0]
+            if selected:
+                index = combo.findText(selected)
+                combo.setCurrentIndex(index if index >= 0 else -1)
+            else:
+                # A visually selected first row would imply activation even
+                # though refresh deliberately blocks its change signal.
+                combo.setCurrentIndex(-1)
+            if self._is_open:
+                root = self._production_store().root
+                status = f'Profiles stored together under {root}'
+            else:
+                status = 'Open the camera to load or save a production profile'
+            if errors:
+                status += '\nProfiles needing repair: ' + '; '.join(errors)
+            self.production_profile_info.setText(status)
+            self.production_profile_info.setToolTip(status)
+        except Exception as exc:
+            self.production_profile_info.setText(f'Cannot list production profiles: {exc}')
+        finally:
+            combo.blockSignals(False)
+        self._update_controls()
+
+    def _activate_production_profile(self, index):
+        """Selecting a named profile validates and loads its complete bundle."""
+        if index < 0 or not self._is_open or self._busy or self._tuning or self._pending_tunes:
+            return
+        name = self.production_profile_combo.itemText(index)
+        if not name or name == self._active_production_profile:
+            return
+        try:
+            data = self._production_store().load(name)
+            expected = {'backend': self.camera_name.lower(),
+                        'serial': (self._opened_device or {}).get('sn', '')}
+            if data['camera'] != expected:
+                raise ValueError('This production profile belongs to a different camera backend or serial number')
+            # Validate static vision assets before asking the SDK to change
+            # exposure, flips, or resolution. A malformed CAD/SIFT/anchor file
+            # must never leave a good live camera in a half-applied profile.
+            from .cad import load_board
+            from .registration import SIFTReference
+            from .probe_registration import _probe_features
+            import json
+            paths = {key: self._production_store().asset_path(name, key) for key in data['assets']}
+            board = load_board(paths['cad'], data['board_layer'])
+            SIFTReference.load(paths['sift'], board)
+            _probe_features(board, json.loads(paths['anchors'].read_text(encoding='utf-8')))
+            if 'planar' in paths:
+                planar = json.loads(paths['planar'].read_text(encoding='utf-8'))
+                if planar.get('schema') != 3 or planar.get('method') != 'opencv-12pose-xy-yaw-undistorted':
+                    raise ValueError('Bundled planar camera-to-workpiece calibration has an unsupported format')
+            self._production_load_pending = name
+            self._submit('production_profile_load', data)
+        except Exception as exc:
+            self._production_load_pending = ''
+            self.production_profile_info.setText(f'Profile not loaded: {exc}')
+            self._message(f'Production profile rejected: {exc}')
+
+    @Slot(object)
+    def _production_profile_loaded(self, data):
+        """Install every profile asset after camera settings passed readback."""
+        from .registration import SIFTReference
+        import json
+        store = self._production_store()
+        name = data['name']
+        paths = {key: store.asset_path(name, key) for key in data['assets']}
+        try:
+            # Load the CAD first because both anchor identities and SIFT data
+            # are validated against its exact geometric features.
+            self._set_pcb_cad(paths['cad'], data['board_layer'])
+            self._set_pcb_intrinsics(str(paths['intrinsics']))
+            reference = SIFTReference.load(paths['sift'], self._pcb_board)
+            with paths['anchors'].open(encoding='utf-8') as stream:
+                recipe = json.load(stream)
+            from .probe_registration import _probe_features
+            _probe_features(self._pcb_board, recipe)
+            planar = None
+            if 'planar' in paths:
+                with paths['planar'].open(encoding='utf-8') as stream:
+                    planar = json.load(stream)
+                if planar.get('schema') != 3 or planar.get('method') != 'opencv-12pose-xy-yaw-undistorted':
+                    raise ValueError('Bundled planar camera-to-workpiece calibration has an unsupported format')
+            self._pcb_sift_reference = reference
+            self._pcb_sift_path = str(paths['sift'])
+            self._pcb_anchor_recipe = recipe
+            self._planar_profile_path = str(paths['planar']) if 'planar' in paths else ''
+            self._planar_profile_data = planar
+            self._profile_assets = {key: str(path) for key, path in paths.items()}
+            self._active_production_profile = name
+            self._startup_stage = None
+            self._settings.setValue('production/last_profile', name)
+            self.pcb_sift_info.setText(f'{paths["sift"].name} · {len(reference.points)} PCB features')
+            self.production_profile_info.setText(
+                f'{name} loaded · CAD: {paths["cad"].name} · layer: {data["board_layer"]} · '
+                f'intrinsics, camera settings, {len(recipe["probe_anchors"])} probe pads and SIFT ready' +
+                (' · planar calibration ready' if planar is not None else ' · planar calibration not attached')
+            )
+            self._start_live_after_profile = not self._is_live
+            self._update_controls()
+            self._message(f'Production profile loaded and verified: {name}')
+        except Exception as exc:
+            self._active_production_profile = ''
+            self._pcb_anchor_recipe = None
+            self._start_live_after_profile = not self._is_live
+            self.production_profile_info.setText(f'Profile assets failed validation: {exc}')
+            self._message(f'Production profile asset error: {exc}')
+
+    def _choose_planar_profile(self):
+        initial = self._planar_profile_path or str(Path.home() / '.local/share/pickplace-workbench/camera-calibration')
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Select planar camera-to-workpiece calibration', initial,
+            'Planar calibration (camera-to-workpiece.json planar-affine.json);;JSON (*.json)',
+            options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return
+        try:
+            import json
+            data = json.loads(Path(path).read_text(encoding='utf-8'))
+            if data.get('schema') != 3 or data.get('method') != 'opencv-12pose-xy-yaw-undistorted':
+                raise ValueError('Select a fitted 12-pose camera-to-workpiece calibration')
+            self._planar_profile_path = str(Path(path).resolve())
+            self._planar_profile_data = data
+            self.production_profile_info.setText(f'Planar calibration selected: {Path(path).name}; save the production profile to bundle it')
+        except Exception as exc:
+            self._message(f'Planar calibration rejected: {exc}')
+
+    def _save_production_profile_as(self):
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle('Save production profile / 保存生产配置')
+        dialog.setLabelText('Production profile name / 生产配置名称')
+        dialog.setInputMode(QInputDialog.TextInput)
+        dialog.setStyleSheet('QDialog, QLabel { background: #252d38; color: #edf1f7; }'
+                             'QLineEdit { background: #151d27; color: #edf1f7; padding: 6px; }'
+                             'QPushButton { background: #34485b; color: #edf1f7; padding: 6px; }')
+        if dialog.exec() == QInputDialog.Accepted:
+            self._save_production_profile(dialog.textValue(), overwrite=False)
+
+    def _save_production_profile(self, name=None, *, overwrite=True):
+        if name is None:
+            name = self.production_profile_combo.currentText()
+            if not name:
+                self._save_production_profile_as()
+                return
+        try:
+            import tempfile
+            if not self._is_open or not self._native_frame_size:
+                raise ValueError('Open the camera before saving a production profile')
+            if self._busy or self._tuning or self._pending_tunes:
+                raise ValueError('Wait for camera tuning and SDK readback to finish before saving')
+            if self._pcb_board is None or self._pcb_intrinsics is None:
+                raise ValueError('Load the matching PCB CAD and camera intrinsics first')
+            if self._pcb_sift_reference is None or self._pcb_anchor_recipe is None:
+                raise ValueError('Register probe pads and teach a SIFT reference before saving the production profile')
+            sources = {
+                'cad': self._pcb_dxf_path,
+                'intrinsics': self._pcb_intrinsics.path,
+                'planar': self._planar_profile_path or None,
+                'sift': self._pcb_sift_path or None,
+            }
+            with tempfile.TemporaryDirectory(prefix='pcb-production-profile-') as temporary:
+                if not sources['sift']:
+                    sift_temp = Path(temporary) / 'sift-reference.npz'
+                    self._pcb_sift_reference.save(sift_temp)
+                    sources['sift'] = sift_temp
+                identity = {'backend': self.camera_name.lower(),
+                            'serial': (self._opened_device or {}).get('sn', '')}
+                data = self._production_store().save(
+                    name, identity, self._capabilities, self._native_frame_size,
+                    self.pcb_layer_combo.currentText(), sources, self._pcb_anchor_recipe,
+                    overwrite=overwrite)
+            self._active_production_profile = data['name']
+            self._settings.setValue('production/last_profile', data['name'])
+            self._refresh_production_profiles(data['name'])
+            self._profile_assets = {key: str(self._production_store().asset_path(data['name'], key))
+                                    for key in data['assets']}
+            self._pcb_sift_path = self._profile_assets['sift']
+            if 'planar' in self._profile_assets:
+                self._planar_profile_path = self._profile_assets['planar']
+            self.production_profile_info.setText(f'{data["name"]} saved with camera settings and {len(data["assets"])} bundled assets')
+            self._message(f'Production profile saved: {data["name"]}')
+        except Exception as exc:
+            self.production_profile_info.setText(f'Production profile not saved: {exc}')
+            self._message(f'Production profile save failed: {exc}')
 
     def _save_profile_as(self):
         dialog = QInputDialog(self)
@@ -1293,14 +1715,19 @@ class CameraWindow(QWidget):
             return
         values, self._pending_tunes = self._pending_tunes, {}
         self._tuning = True
+        self._update_controls()
         self.worker.submit('tune', values)
 
     def _tuning_done(self, result):
         self._tuning = False
+        self._update_controls()
         if self._closing:
             return
         parameters = result['parameters']
         if parameters is not None:
+            # Save only the last SDK-confirmed camera values in a production
+            # profile, not the first-open capability snapshot.
+            self._capabilities = parameters
             # Never let an older SDK readback jump the handle back underneath
             # an ongoing drag or overwrite the next coalesced user edit.
             for key in result['requested']:
@@ -1375,6 +1802,12 @@ class CameraWindow(QWidget):
 
     @Slot()
     def _finish_close(self):
+        # QThread.finished may be delivered just before Qt reports
+        # isRunning()==False. Retrying on the GUI loop avoids closeEvent
+        # ignoring the close a second time after the only finished signal.
+        if self.worker.isRunning():
+            QTimer.singleShot(25, self._finish_close)
+            return
         self.close()
 
     def closeEvent(self, event):
@@ -1385,6 +1818,10 @@ class CameraWindow(QWidget):
             self._close_after_pose = True
             event.ignore()
             return
+        if self._anchor_editor_image is not None:
+            # The editor is a top-level child window and would otherwise stay
+            # visible after the camera window begins its asynchronous shutdown.
+            self._anchor_editor_image.close()
         if self.planar_window is not None:
             self.planar_window.close()
             self.planar_window = None

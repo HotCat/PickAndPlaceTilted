@@ -4,6 +4,7 @@ import json
 import os
 import threading
 import time
+from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtTest import QTest
@@ -88,6 +89,7 @@ def wait_for(predicate):
 @pytest.fixture
 def profile_window(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path))
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path))
     app = QApplication.instance() or QApplication([])
     camera = ProfileCamera()
     window = CameraWindow(camera_factory=lambda: camera, camera_name='MindVision', preview_only=True)
@@ -215,3 +217,48 @@ def test_failed_sdk_apply_resumes_live_and_does_not_claim_profile_loaded(profile
     wait_for(lambda: not window._busy and window._profile_pending is None and not window._tuning)
     assert not window._profile_store().path('Bad').exists()
     assert 'cancelled' in window.status.text()
+
+
+def test_production_save_button_does_not_pass_clicked_boolean_as_profile_name(profile_window):
+    window, _camera = profile_window
+    save_handler = Mock()
+    window._save_production_profile = save_handler
+    window.production_save_button.click()
+    save_handler.assert_called_once_with()
+
+
+def test_manual_camera_open_activates_the_remembered_production_profile(profile_window, tmp_path):
+    window, _camera = profile_window
+
+    class ProfileListing:
+        root = tmp_path / 'profiles'
+        def list_profiles(self): return ['H89A'], []
+
+    window._settings.setValue('production/last_profile', 'H89A')
+    window._production_store = lambda: ProfileListing()
+    window.disconnect_button.click()
+    wait_for(lambda: not window._is_open and not window._busy)
+    with patch.object(window, '_activate_production_profile') as activate:
+        window.open_button.click()
+        wait_for(lambda: window._is_open and not window._busy)
+        activate.assert_called_once_with(window.production_profile_combo.findText('H89A'))
+
+
+def test_manual_camera_open_activates_the_only_profile_without_saved_selection(profile_window, tmp_path):
+    window, _camera = profile_window
+
+    class ProfileListing:
+        root = tmp_path / 'profiles'
+        def list_profiles(self): return ['H89A'], []
+
+    window._settings.remove('production/last_profile')
+    # The production launcher passes the legacy camera-only default --profile
+    # mycat. It must not hide the sole production profile H89A.
+    window.startup_profile = 'mycat'
+    window._production_store = lambda: ProfileListing()
+    window.disconnect_button.click()
+    wait_for(lambda: not window._is_open and not window._busy)
+    with patch.object(window, '_activate_production_profile') as activate:
+        window.open_button.click()
+        wait_for(lambda: window._is_open and not window._busy)
+        activate.assert_called_once_with(window.production_profile_combo.findText('H89A'))

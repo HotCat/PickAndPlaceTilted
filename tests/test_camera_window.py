@@ -3,6 +3,7 @@ import os
 import sys
 import threading
 import time
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -103,6 +104,9 @@ class CameraWindowTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        self._old_xdg_data_home = os.environ.get('XDG_DATA_HOME')
+        self._test_data_home = tempfile.TemporaryDirectory(prefix='camera-window-test-')
+        os.environ['XDG_DATA_HOME'] = self._test_data_home.name
         self.errors = []
         self.old_hook = sys.excepthook
         sys.excepthook = lambda *args: self.errors.append(args)
@@ -120,6 +124,11 @@ class CameraWindowTests(unittest.TestCase):
         self.app.processEvents()
         sys.excepthook = self.old_hook
         self.assertEqual(self.errors, [])
+        if self._old_xdg_data_home is None:
+            os.environ.pop('XDG_DATA_HOME', None)
+        else:
+            os.environ['XDG_DATA_HOME'] = self._old_xdg_data_home
+        self._test_data_home.cleanup()
 
     def wait_until(self, predicate):
         deadline = time.monotonic() + 3
@@ -322,7 +331,7 @@ class CameraWindowTests(unittest.TestCase):
         # Registration snapshots intentionally leave acquisition stopped.
         editor.snapshot_callback()
         self.wait_until(lambda: not self.window._is_live and not self.window._busy)
-        self.assertFalse(self.window.pcb_resume_button.isEnabled())
+        self.assertTrue(self.window.pcb_resume_button.isEnabled())
 
         # Closing hides the editor; it does not have to destroy the QObject.
         # The explicit close signal keeps the action available for the paused
@@ -331,6 +340,20 @@ class CameraWindowTests(unittest.TestCase):
         self.assertIsNone(self.window._anchor_editor_image)
         self.assertTrue(self.window.pcb_resume_button.isEnabled())
         self.assertIsNone(self.window._pcb_overlay_frame)
+
+        self.window.pcb_resume_button.click()
+        self.wait_until(lambda: self.window._is_live and not self.window._busy)
+        self.assertFalse(self.window.pcb_resume_button.isEnabled())
+
+    def test_registration_capture_pauses_live_view_and_enables_resume(self):
+        self.open_camera()
+        self.window.live_button.click()
+        self.wait_until(lambda: self.window._is_live and not self.window._busy)
+        self.assertFalse(self.window.pcb_resume_button.isEnabled())
+
+        self.window.capture_registration_snapshot()
+        self.wait_until(lambda: not self.window._is_live and not self.window._busy)
+        self.assertTrue(self.window.pcb_resume_button.isEnabled())
 
         self.window.pcb_resume_button.click()
         self.wait_until(lambda: self.window._is_live and not self.window._busy)
@@ -364,6 +387,9 @@ class CameraWindowTests(unittest.TestCase):
         self.assertEqual(self.fake.apply_history, [{'gain': 6.}, {'gain': 18.}])
         # Fake camera returns its old value; never jump back during a drag.
         self.assertEqual(gain.spin.value(), 18.)
+        # Saved production settings are sourced from SDK readback, not the
+        # requested slider position when a camera rejects/coerces a write.
+        self.assertEqual(self.window._capabilities['gain']['value'], 3.5)
         self.assertTrue(self.fake.is_streaming)
         self.assertNotIn(threading.get_ident(), self.fake.thread_ids)
         gain.slider.setSliderDown(False)
@@ -513,8 +539,18 @@ class CameraWindowTests(unittest.TestCase):
         self.assertNotIn(threading.get_ident(), self.fake.thread_ids)
 
     def test_launcher_autostart_uses_exact_serial_and_runs_on_worker(self):
+        import tempfile
+        data_home = tempfile.TemporaryDirectory(prefix='camera-autostart-test-')
+        self.addCleanup(data_home.cleanup)
+        old_data_home = os.environ.get('XDG_DATA_HOME')
+        os.environ['XDG_DATA_HOME'] = data_home.name
+        self.addCleanup(lambda: os.environ.pop('XDG_DATA_HOME', None) if old_data_home is None
+                        else os.environ.__setitem__('XDG_DATA_HOME', old_data_home))
         fake = FakeCamera()
         other = CameraWindow(camera_factory=lambda: fake, device_serial='123', auto_preview=True)
+        # A machine-level remembered production profile should not change this
+        # test's legacy camera-only autostart scenario.
+        other._settings.setValue('production/last_profile', '')
         worker = other.worker
         try:
             other.show()

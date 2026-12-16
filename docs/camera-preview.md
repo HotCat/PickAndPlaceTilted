@@ -26,27 +26,42 @@ using it on the real robot.
 
 ## PCB center and rotation from CAD / 通过 CAD 估计 PCB 中心与旋转
 
-In **PCB CAD pose / PCB CAD 位姿**, open the board's ASCII DXF, select the layer
-containing one closed board outline, and select the fitted intrinsic profile
-for the currently open camera. The profile must match the camera backend and
-serial, native resolution preset, image dimensions, and mirror state. Click
-**Estimate PCB pose from snapshot / 拍照估计 PCB 位姿**. The app captures a new
-full-resolution image, undistorts it with the profile's OpenCV Brown-5 `K` and
-`D`, then estimates the CAD pose from the H98 fixture-hole geometry and visible
-partial contour. The green line is the projected CAD outline; the red cross
-marks its area centroid. Results report the centroid in DXF-local millimetres,
-its pixel location in the undistorted image, the CAD `+X` angle (positive
-clockwise in image coordinates), scale, contour support, and fit time. The
-overlay stays on screen until **Resume live preview** is clicked.
+The preview now uses named **Production profiles / 生产配置** as the operator
+entry point. Create one profile during setup (for example `H89二代key`), attach
+the board DXF, matching intrinsic calibration, and planar camera-to-workpiece
+calibration, then use **Register using probe pads…** to match at least two pads
+and teach a SIFT reference from the verified overlay. Click **Save profile** to
+bundle the current setup. Camera settings (exposure, gain, gamma, contrast,
+resolution, auto exposure and X/Y mirrors), CAD layer, calibration files,
+probe recipe and SIFT template are saved together. Planar calibration sample
+images are bundled with that calibration as well.
 
-The selected DXF/layer and intrinsic file are remembered locally for the next
-preview launch. This parser supports the project's millimetre ASCII DXF recipe;
-binary DWG files must first be exported as DXF. Current registration expects a
-single closed outline and the four H98 corner fixture circles. Pose is an
-image-space coarse estimate for visual aiming, not a robot/workpiece transform,
-hand-eye calibration, or qualified placement result. The frame's `+X` rotation
-is measured relative to camera image axes; it does not by itself say which
-direction the robot should rotate. Validate the overlay and repeatability at
+In production, select the profile name. The preview validates and loads its
+camera settings and vision assets into memory, then waits with live preview
+running. **Evaluate PCB registration / 评估 PCB 配准** captures a fresh frame,
+undistorts it with the profile's OpenCV Brown-5 `K` and `D`, locates the saved
+probe pads using the SIFT pose seed plus local circle refinement, and draws the
+CAD contour and red PCB-center mark over the captured image. Results report the
+center in DXF-local millimetres and undistorted image pixels, plus the CAD `+X`
+angle (positive clockwise in image coordinates). The overlay stays visible
+until **Resume live preview** is clicked. This evaluation only estimates an
+image-space pose; it does not command the robot.
+
+The first-time setup controls are under **Profile setup and camera parameters…**.
+After changing a calibration or camera setting, click **Save profile** to
+update the selected bundle. **Save as…** creates a new production profile.
+Each profile is stored together under:
+
+```text
+~/.local/share/pickplace-workbench/production-profiles/<profile-name-scope>/
+```
+
+The profile is tied to a camera backend and serial. Activation refuses a
+different camera or any missing, invalid, or CAD-incompatible asset before
+starting an evaluation.
+
+This parser supports the project's millimetre ASCII DXF recipe; binary DWG
+files must first be exported as DXF. Validate the overlay and repeatability at
 the intended camera height, focus, lighting, and production resolution before
 using estimates for motion.
 
@@ -88,59 +103,17 @@ Gamma and contrast use the same native scales as GTK_demo (100 is neutral on
 this camera). Applying them selects the SDK's parameter-generated LUT so their
 changes affect the processed image.
 
-## Camera profiles / 相机参数配置
+## Camera-only settings profiles / 单独的相机参数配置
 
-At the top of **Camera parameters / 相机参数**:
-
-- **Save as… / 另存为…**: name a new profile after tuning, for example
-  `Chessboard` or `Part inspection`. The name must be unique for this camera.
-- **Save / 保存**: update the selected profile with the current camera values.
-- Select a profile, then **Load / 加载** to apply it. Selecting a name alone
-  does not change the camera. Profiles are discovered again when opening the
-  camera, so they remain available after restarting preview.
-
-Each profile is a separate, editable UTF-8 JSON configuration file underneath:
-
-```text
-~/.config/pickplace-workbench/camera-profiles/<backend>/<camera-serial-scope>/<profile-name-scope>.json
-```
-
-The scopes include readable names and hashes to keep file paths unambiguous.
-The complete path is shown beneath the profile buttons and in launcher logs.
-`XDG_CONFIG_HOME` overrides `~/.config`. English and Chinese names are supported.
-Profiles are independent of the source checkout and are not committed to Git.
-
-Save waits for any queued/in-flight slider edits, then records **actual SDK
-readback**: exposure, gain, gamma, contrast where supported, auto exposure,
-mirrors, native image size, resolution preset and ROI/binning geometry. Apply
-pending resolution/mirror form edits first if you want those saved; Save does
-not silently apply an unapplied form. When auto exposure is on, the saved
-exposure is a snapshot; loading restores automatic mode rather than fixing that
-exposure value. Existing profiles are updated only by the explicit Save button.
-
-Load checks backend/serial, supported parameters, ranges and resolution preset
-before writing. It cancels queued slider edits, waits for any in-flight write,
-pauses live acquisition, applies the profile, checks SDK readback and resumes
-live acquisition if previously running. An SDK failure is reported and actual
-readback is shown; hardware parameter writes are not transactional, so a partial
-failure can leave some settings changed. Invalid profiles are never silently
-clamped or applied to a different camera. Malformed files are listed in the
-profile panel instead of hiding the error.
-
-MindVision presets can be restored directly. Custom ROIs and Hikvision
-ROI/binning modes currently require their saved geometry to match the camera's
-current mode; otherwise loading stops with an explanation. Profiles contain
-camera tuning settings, **not** intrinsic K/distortion, lens focus or robot
-calibration. Changing resolution or mirrors may invalidate a previously fitted
-intrinsic calibration. Camera open continues to preserve the camera's existing
-settings; profiles are applied only when Load is clicked.
-
-在 **相机参数** 顶部，调节好后点击 **另存为…** 创建命名配置，例如“棋盘标定”或
-“零件检测”。点击 **保存** 更新当前选中的配置；切换到其他配置后点击 **加载**
-才会应用。每个配置独立保存为 JSON 文件，按相机接口和序列号隔离，重启后仍可选择。
-保存会等待滑块写入完成，再读取相机的实际参数；未应用的分辨率、镜像修改需先点击
-Apply。加载会校验配置、应用参数并恢复之前的实时预览，失败时显示错误。
-文件路径显示在按钮下方及启动器日志中。配置不包含相机内参、镜头对焦或机器人标定。
+Operators use the bundled **Production profile / 生产配置** at the top of the
+main window. Former camera-only JSON settings remain on disk for compatibility,
+but their separate Save/Load controls are hidden. Camera exposure, gain, gamma,
+contrast, resolution and X/Y mirrors are saved with the CAD, intrinsic
+calibration, optional planar calibration, probe-anchor recipe and SIFT reference
+in one production profile. Tune or change setup assets, then click **Save
+profile / 保存配置** to update the selected profile, or **Save as… / 另存为…**
+to create another. Activation applies camera values and loads the whole validated
+bundle together.
 
 The **Resolution / 分辨率** list comes from `CameraGetCapability`, just like
 GTK_demo. It selects a real acquisition preset with its complete ROI/binning

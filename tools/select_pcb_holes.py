@@ -308,6 +308,7 @@ class HoleSelector(QMainWindow):
     closed = Signal()
     probe_pose_ready = Signal(object)
     sift_reference_ready = Signal(object)
+    anchor_recipe_ready = Signal(object)
 
     def __init__(self, initial_path: str | None = None, initial_image: str | None = None,
                  snapshot_callback=None, intrinsics=None, initial_layer="KEEPOUTLAYER"):
@@ -739,6 +740,7 @@ class HoleSelector(QMainWindow):
             "matrix": self.last_registration_matrix.copy(),
             "image": self.source_bgr_image.copy(),
             "sift_reference": self.sift_reference,
+            "anchor_recipe": self.anchor_recipe_data(),
             "diagnostics": {
                 "method": "manual probe-pad pairs",
                 "probe_pair_count": len(paired),
@@ -955,8 +957,22 @@ class HoleSelector(QMainWindow):
             self.save_anchors(path)
 
     def save_anchors(self, path):
-        if self.board is None or (len(self.canvas.assignments) != 4 and len(self.extra_anchors) < 2):
+        payload = self.anchor_recipe_data()
+        if payload is None:
             return
+        try:
+            Path(path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.critical(self, "Could not save anchors", str(exc))
+            return
+        description = (f"Saved A1–A4 and {len(self.extra_anchors)} probe selections"
+                       if payload['anchors'] else f"Saved {len(self.extra_anchors)} probe-pad selections")
+        self.statusBar().showMessage(f"{description} to {path}")
+
+    def anchor_recipe_data(self):
+        """Return a validated-geometry recipe suitable for a profile bundle."""
+        if self.board is None or (len(self.canvas.assignments) != 4 and len(self.extra_anchors) < 2):
+            return None
         anchors = []
         if len(self.canvas.assignments) == 4:
             for slot, name in enumerate(SLOT_NAMES):
@@ -970,8 +986,13 @@ class HoleSelector(QMainWindow):
                     "center_board_mm": [float(v) for v in local],
                     "radius_mm": float(self.board.radii[index]),
                 })
-        schema = "pcbvision.fixture_anchors.v2" if len(anchors) == 4 else "pcbvision.probe_anchors.v1"
-        payload = {
+        # Production pose evaluation is driven by the manually paired probe
+        # pads. Fixture-hole selections may be present for the legacy editor,
+        # but they are not part of the active pose fit and must not change the
+        # recipe schema when a valid probe-pad set exists.
+        schema = ("pcbvision.probe_anchors.v1" if len(self.extra_anchors) >= 2
+                  else "pcbvision.fixture_anchors.v2")
+        return {
             "schema": schema,
             "cad_file": str(self.cad_path.resolve()),
             "units": self.board.units,
@@ -987,14 +1008,6 @@ class HoleSelector(QMainWindow):
                 for a in self.extra_anchors
             ],
         }
-        try:
-            Path(path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        except OSError as exc:
-            QMessageBox.critical(self, "Could not save anchors", str(exc))
-            return
-        description = (f"Saved A1–A4 and {len(self.extra_anchors)} probe selections"
-                       if anchors else f"Saved {len(self.extra_anchors)} probe-pad selections")
-        self.statusBar().showMessage(f"{description} to {path}")
 
     def load_recipe_dialog(self):
         if self.board is None:

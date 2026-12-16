@@ -10,6 +10,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import shutil
 
 import cv2
 import numpy as np
@@ -123,10 +124,15 @@ class FiducialView(QWidget):
 
 class PlanarMappingWindow(QDialog):
     """Collect calibration views, fit affine map and verify with a bounded move."""
-    def __init__(self, camera_window, parent=None, *, link=None):
+    profile_saved = Signal(str)
+
+    def __init__(self, camera_window, parent=None, *, link=None,
+                 profile_directory=None, profile_path=None):
         super().__init__(parent or camera_window, Qt.Window)
         self.camera = camera_window
         self.link = link or RobotStudioLink()
+        self.profile_directory = Path(profile_directory).resolve() if profile_directory else None
+        self.profile_path = Path(profile_path).resolve() if profile_path else None
         self.setWindowTitle('Planar camera-to-workpiece calibration / 平面相机标定')
         self.resize(1180, 800)
         self.samples = []
@@ -214,6 +220,8 @@ class PlanarMappingWindow(QDialog):
         self._link_timer = QTimer(self); self._link_timer.setInterval(500); self._link_timer.timeout.connect(self.refresh_robot_state); self._link_timer.start()
         self.refresh_robot_state()
         self._style()
+        if self.profile_path and self.profile_path.is_file():
+            self.load_profile(self.profile_path)
 
     @staticmethod
     def _row(*items):
@@ -493,7 +501,8 @@ class PlanarMappingWindow(QDialog):
                                   float(state['plane_xyz'][2]), float(pending['yaw_deg']), kind)
             sample.plane_signature = state['plane_signature']
             sample.timestamp = datetime.now(timezone.utc).isoformat()
-            folder = _data_root()/self._safe_name(self.profile_name.text())/'views'
+            folder = ((self.profile_directory/'assets'/'planar-views') if self.profile_directory else
+                      _data_root()/self._safe_name(self.profile_name.text())/'views')
             folder.mkdir(parents=True, exist_ok=True)
             path = folder/f'view-{len(self.samples)+1:03d}.png'
             if not cv2.imwrite(str(path), self.latest_frame):
@@ -712,40 +721,64 @@ class PlanarMappingWindow(QDialog):
         try:
             if self.fit is None: raise ValueError('Fit the affine mapping before saving')
             if self.calibration is None: raise ValueError('Fit all 9 XY + 3 yaw captures before saving')
-            path = _data_root()/self._safe_name(self.profile_name.text())/'planar-affine.json'
+            path = (self.profile_path or
+                    ((self.profile_directory/'assets'/'camera-to-workpiece.json') if self.profile_directory else
+                     _data_root()/self._safe_name(self.profile_name.text())/'planar-affine.json'))
             path.parent.mkdir(parents=True, exist_ok=True)
             samples = []
-            for sample in self.samples:
+            for index, sample in enumerate(self.samples, 1):
                 row = asdict(sample)
                 row.update(plane_signature=sample.plane_signature, timestamp=sample.timestamp)
+                image = Path(sample.image).resolve()
+                if self.profile_directory:
+                    views = path.parent/'planar-views'
+                    views.mkdir(parents=True, exist_ok=True)
+                    target = views/f'view-{index:03d}{image.suffix.lower() or ".png"}'
+                    if image != target.resolve(): shutil.copy2(image, target)
+                    row['image'] = str(Path('planar-views')/target.name)
                 samples.append(row)
+            intrinsics_path = self.intrinsics.path
+            if self.profile_directory:
+                try:
+                    intrinsics_path = str(Path(intrinsics_path).resolve().relative_to(path.parent.resolve()))
+                except ValueError:
+                    pass
             data = {'schema': 3, 'method': 'opencv-12pose-xy-yaw-undistorted', 'board_inner_corners': [self.board_cols.value(), self.board_rows.value()],
                     'square_mm': self.square_mm.value(), 'plane_signature': self.samples[0].plane_signature,
                     'camera': self.camera_metadata,
-                    'intrinsics_path': self.intrinsics.path,
+                    'intrinsics_path': intrinsics_path,
                     'fit': asdict(self.fit), 'calibration': asdict(self.calibration), 'samples': samples}
             temporary = path.with_suffix('.tmp'); temporary.write_text(json.dumps(data, indent=2)); temporary.replace(path)
+            self.profile_path = path
             self.status.setText(f'Saved calibration profile: {path}')
+            self.profile_saved.emit(str(path))
         except Exception as exc: QMessageBox.warning(self, 'Save failed', str(exc))
 
-    def load_profile(self):
-        path, _ = QFileDialog.getOpenFileName(self, 'Load planar calibration', str(_data_root()), 'Planar calibration (*.json)')
-        if not path: return
+    def load_profile(self, path=None):
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(self, 'Load planar calibration', str(_data_root()), 'Planar calibration (*.json)')
+            if not path: return
+        path = Path(path).resolve()
         try:
-            data = json.loads(Path(path).read_text())
+            data = json.loads(path.read_text(encoding='utf-8'))
             if data.get('schema') != 3 or data.get('method') != 'opencv-12pose-xy-yaw-undistorted':
                 raise ValueError('This is not a 12-pose calibration profile. Start a fresh 9 XY + 3 yaw calibration as requested.')
-            self.intrinsics = CameraIntrinsics.load(data['intrinsics_path'], self._camera_identity())
+            intrinsics_path = Path(data['intrinsics_path'])
+            if not intrinsics_path.is_absolute(): intrinsics_path = path.parent/intrinsics_path
+            self.intrinsics = CameraIntrinsics.load(str(intrinsics_path), self._camera_identity())
             warning = (' Review: ' + '; '.join(self.intrinsics.warnings)) if self.intrinsics.warnings else ''
             self.intrinsics_label.setText(
                 f"Loaded: {self.intrinsics.path}\nStatus: {self.intrinsics.status}; undistortion active.{warning}")
             self.board_cols.setValue(int(data['board_inner_corners'][0])); self.board_rows.setValue(int(data['board_inner_corners'][1])); self.square_mm.setValue(float(data['square_mm']))
             self.profile_name.setText(Path(path).parent.name)
+            self.profile_path = path
             self.camera_metadata = data.get('camera')
             self.collection_spec = (self.board_cols.value(), self.board_rows.value(), self.square_mm.value())
-            self.samples = [PlanarSample(**{k: sample[k] for k in
+            self.samples = [PlanarSample(**{**{k: sample[k] for k in
                 ('image', 'fiducial_px', 'robot_xy_mm', 'tcp_rpy_deg',
-                 'robot_z_mm', 'plane_yaw_deg', 'capture_kind')}) for sample in data['samples']]
+                 'robot_z_mm', 'plane_yaw_deg', 'capture_kind')},
+                 'image': str((path.parent/sample['image']).resolve()) if not Path(sample['image']).is_absolute() else sample['image']})
+                for sample in data['samples']]
             for sample, saved in zip(self.samples, data['samples']):
                 sample.plane_signature = saved['plane_signature']; sample.timestamp = saved.get('timestamp')
             if self.samples:

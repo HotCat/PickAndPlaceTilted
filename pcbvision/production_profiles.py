@@ -1,0 +1,210 @@
+"""Self-contained operator profiles for repeatable PCB camera setup.
+
+Each named production profile keeps its CAD, camera calibration, planar
+calibration, probe recipe and SIFT template together with the verified camera
+settings that were active when the profile was saved. The manifest references
+only profile-local assets, so moving a profile directory preserves its setup.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import unicodedata
+
+from launcher.config import atomic_json
+
+from .camera_profiles import ProfileStore
+
+
+ASSETS = {
+    'cad': ('board.dxf', '.dxf'),
+    'intrinsics': ('camera-intrinsics.json', '.json'),
+    'planar': ('camera-to-workpiece.json', '.json'),
+    'sift': ('pcb-sift-reference.npz', '.npz'),
+}
+
+
+def profile_root():
+    return Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share')) / \
+        'pickplace-workbench/production-profiles'
+
+
+def _normalized_name(name):
+    value = unicodedata.normalize('NFC', name.strip()) if isinstance(name, str) else ''
+    if (not value or len(value) > 80 or any(ord(char) < 32 or char in '/\\' for char in value)):
+        raise ValueError('Use a profile name of 1–80 characters without slashes')
+    return value
+
+
+def _directory_key(name):
+    readable = re.sub(r'[^\w.-]+', '-', name, flags=re.UNICODE).strip('.-')[:40] or 'profile'
+    import hashlib
+    return f'{readable}-{hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]}'
+
+
+class ProductionProfileStore:
+    """Persist validated, portable production setups under one profile root."""
+
+    def __init__(self, root=None):
+        self.root = Path(root if root is not None else profile_root()).expanduser().resolve()
+
+    def directory(self, name):
+        return self.root / _directory_key(_normalized_name(name))
+
+    def manifest_path(self, name):
+        return self.directory(name) / 'profile.json'
+
+    def _camera_store(self, camera):
+        if not isinstance(camera, dict):
+            raise ValueError('Camera identity is missing from this production profile')
+        return ProfileStore(camera.get('backend', ''), camera.get('serial', ''))
+
+    def validate(self, data, *, check_assets=True):
+        if (not isinstance(data, dict) or data.get('schema_version') != 1 or
+                data.get('kind') != 'pcb_production_profile'):
+            raise ValueError('Unsupported production profile format')
+        if _normalized_name(data.get('name')) != data['name']:
+            raise ValueError('Production profile name is invalid')
+        if not isinstance(data.get('board_layer'), str) or not data['board_layer']:
+            raise ValueError('Production profile must select a CAD outline layer')
+        camera_store = self._camera_store(data.get('camera'))
+        camera_store.validate(data.get('camera_settings'))
+        assets = data.get('assets')
+        if not isinstance(assets, dict) or set(assets) - set((*ASSETS, 'anchors')):
+            raise ValueError('Invalid production profile asset map')
+        for key, relative in assets.items():
+            if not isinstance(relative, str) or not relative:
+                raise ValueError(f'Invalid {key} asset reference')
+            path = (self.directory(data['name']) / relative).resolve()
+            try:
+                path.relative_to(self.directory(data['name']).resolve())
+            except ValueError as exc:
+                raise ValueError(f'{key} asset must stay inside its production profile') from exc
+            if check_assets and not path.is_file():
+                raise ValueError(f'Missing {key} asset in production profile: {path.name}')
+        if 'cad' not in assets or 'intrinsics' not in assets or 'anchors' not in assets or 'sift' not in assets:
+            raise ValueError('Production profile needs CAD, matching intrinsics, probe anchors and a SIFT reference')
+        anchor_path = self.directory(data['name']) / assets['anchors']
+        if check_assets:
+            recipe = json.loads(anchor_path.read_text(encoding='utf-8'))
+            if recipe.get('schema') != 'pcbvision.probe_anchors.v1' or len(recipe.get('probe_anchors', [])) < 2:
+                raise ValueError('Production profile needs at least two saved probe-pad anchors')
+            if 'planar' in assets:
+                planar_path = self.directory(data['name']) / assets['planar']
+                planar = json.loads(planar_path.read_text(encoding='utf-8'))
+                if (planar.get('schema') != 3 or
+                        planar.get('method') != 'opencv-12pose-xy-yaw-undistorted' or
+                        len(planar.get('samples', [])) != 12 or
+                        not isinstance(planar.get('calibration'), dict) or
+                        'calibration_z_mm' not in planar['calibration']):
+                    raise ValueError('Planar asset must contain the fitted 9 XY + 3 yaw calibration and saved Z')
+        return data
+
+    def list_profiles(self):
+        names, errors = [], []
+        if not self.root.exists():
+            return names, errors
+        for manifest in sorted(self.root.glob('*/profile.json')):
+            try:
+                data = json.loads(manifest.read_text(encoding='utf-8'))
+                if manifest != self.manifest_path(data.get('name')):
+                    raise ValueError('Manifest folder does not match its profile name')
+                self.validate(data)
+                names.append(data['name'])
+            except Exception as exc:
+                errors.append(f'{manifest.parent.name}: {exc}')
+        return sorted(names, key=str.casefold), errors
+
+    def load(self, name):
+        path = self.manifest_path(name)
+        data = json.loads(path.read_text(encoding='utf-8'))
+        self.validate(data)
+        if data['name'] != _normalized_name(name):
+            raise ValueError('Production profile name does not match its manifest')
+        return data
+
+    def asset_path(self, name, key):
+        if key not in ASSETS and key != 'anchors':
+            raise ValueError(f'Unknown profile asset: {key}')
+        data = self.load(name)
+        return self.directory(name) / data['assets'][key]
+
+    def save(self, name, camera_identity, parameters, image_size, board_layer, sources,
+             anchor_recipe, *, overwrite=False):
+        """Copy current validated setup into profile-local files and manifest."""
+        name = _normalized_name(name)
+        target = self.directory(name)
+        manifest = target / 'profile.json'
+        if manifest.exists() and not overwrite:
+            raise ValueError('Production profile already exists; select it and use Save')
+        target.mkdir(parents=True, exist_ok=True)
+
+        camera_store = self._camera_store(camera_identity)
+        camera_settings = camera_store.build(name, parameters, image_size, overwrite=overwrite)
+        asset_map = {}
+        sources = sources or {}
+        for key, (filename, _expected_suffix) in ASSETS.items():
+            source = sources.get(key)
+            if source:
+                source = Path(source).expanduser().resolve()
+                if not source.is_file():
+                    raise ValueError(f'Cannot find {key} source file: {source}')
+                # Keep recognizable, stable filenames inside the profile bundle.
+                asset_path = target / 'assets' / filename
+                asset_path.parent.mkdir(parents=True, exist_ok=True)
+                if key == 'planar':
+                    # Planar calibration manifests point at training images and
+                    # intrinsics. Bundle those files too and use relative paths
+                    # so moving the production profile preserves the fit.
+                    planar = json.loads(source.read_text(encoding='utf-8'))
+                    if planar.get('schema') != 3 or planar.get('method') != 'opencv-12pose-xy-yaw-undistorted':
+                        raise ValueError('Unsupported planar camera-to-workpiece calibration')
+                    if (len(planar.get('samples', [])) != 12 or
+                            not isinstance(planar.get('calibration'), dict) or
+                            'calibration_z_mm' not in planar['calibration']):
+                        raise ValueError('Planar profile must include the fitted 9 XY + 3 yaw calibration and saved Z')
+                    views = asset_path.parent / 'planar-views'
+                    views.mkdir(parents=True, exist_ok=True)
+                    for index, sample in enumerate(planar.get('samples', []), 1):
+                        image_source = Path(sample['image']).expanduser()
+                        if not image_source.is_absolute():
+                            image_source = source.parent / image_source
+                        if not image_source.is_file():
+                            raise ValueError(f'Planar calibration sample image is missing: {image_source}')
+                        image_name = f'view-{index:03d}{image_source.suffix.lower() or ".png"}'
+                        image_target = views / image_name
+                        if image_source.resolve() != image_target.resolve():
+                            shutil.copy2(image_source, image_target)
+                        sample['image'] = f'planar-views/{image_name}'
+                    planar['intrinsics_path'] = 'camera-intrinsics.json'
+                    atomic_json(asset_path, planar)
+                elif source != asset_path.resolve():
+                    shutil.copy2(source, asset_path)
+                asset_map[key] = str(asset_path.relative_to(target))
+        if anchor_recipe:
+            anchor_path = target / 'assets' / 'probe-anchor-recipe.json'
+            anchor_path.parent.mkdir(parents=True, exist_ok=True)
+            bundled_recipe = dict(anchor_recipe)
+            if 'cad' in asset_map:
+                bundled_recipe['cad_file'] = asset_map['cad']
+            atomic_json(anchor_path, bundled_recipe)
+            asset_map['anchors'] = str(anchor_path.relative_to(target))
+
+        if not {'cad', 'intrinsics', 'sift'} <= asset_map.keys() or 'anchors' not in asset_map:
+            raise ValueError('Save matching CAD, camera intrinsics, SIFT reference and at least two probe anchors first')
+        data = {
+            'schema_version': 1,
+            'kind': 'pcb_production_profile',
+            'name': name,
+            'board_layer': str(board_layer),
+            'camera': dict(camera_store.identity),
+            'camera_settings': camera_settings,
+            'assets': asset_map,
+        }
+        self.validate(data, check_assets=False)
+        atomic_json(manifest, data)
+        self.validate(data)
+        return data

@@ -100,6 +100,16 @@ class ProfileStore:
         return sorted(names, key=str.casefold), errors
 
     def save(self, name, parameters, image_size, *, overwrite=False):
+        data = self.build(name, parameters, image_size, overwrite=overwrite)
+        atomic_json(self.path(name), data)
+        return data
+
+    def build(self, name, parameters, image_size, *, overwrite=False):
+        """Build a validated camera-settings record without writing it.
+
+        Production profiles embed this record alongside PCB-specific assets,
+        while the standalone camera-profile UI can still save it separately.
+        """
         name = profile_name(name)
         path = self.path(name)
         now = datetime.now(timezone.utc).isoformat(timespec='seconds')
@@ -118,7 +128,6 @@ class ProfileStore:
                     'resolution_id': resolution_id, 'resolution_label': label,
                     'geometry': parameters.get('acquisition_geometry')}}
         self.validate(data)
-        atomic_json(path, data)
         return data
 
     def values_for_camera(self, data, parameters, image_size):
