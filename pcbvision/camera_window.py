@@ -12,7 +12,7 @@ import numpy as np
 from PySide6.QtCore import QSettings, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout,
     QWidget,
 )
@@ -272,16 +272,17 @@ class PcbPoseJob(QThread):
     succeeded = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, frame, board, intrinsics, parent=None):
+    def __init__(self, frame, board, intrinsics, reference=None, parent=None):
         super().__init__(parent)
         self.frame = frame
         self.board = board
         self.intrinsics = intrinsics
+        self.reference = reference
 
     def run(self):
         try:
             from .pose_estimation import draw_pose_overlay, estimate_pcb_pose
-            result = estimate_pcb_pose(self.frame, self.board, self.intrinsics)
+            result = estimate_pcb_pose(self.frame, self.board, self.intrinsics, self.reference)
             result['overlay'] = draw_pose_overlay(result['image'], self.board, result)
             self.succeeded.emit(result)
         except Exception as exc:
@@ -294,9 +295,10 @@ class CameraWindow(QWidget):
 
     def __init__(self, parent=None, camera_factory=_make_camera, *,
                  camera_name="Hikvision", preview_only=False, device_serial="",
-                 auto_preview=False, log_stdout=False):
+                 auto_preview=False, log_stdout=False, startup_profile=""):
         super().__init__(parent, Qt.Window)
         self.device_serial = device_serial
+        self.startup_profile = startup_profile.strip()
         self.log_stdout = log_stdout
         self._startup_stage = 'scan' if auto_preview else None
         self._devices_received = False
@@ -318,6 +320,9 @@ class CameraWindow(QWidget):
         self._pcb_board = None
         self._pcb_dxf_path = ''
         self._pcb_intrinsics = None
+        self._pcb_sift_reference = None
+        self._pcb_sift_path = ''
+        self._anchor_editor_image = None
         self._pcb_pose_pending = False
         self._pcb_pose_job = None
         self._pcb_overlay_frame = None
@@ -358,25 +363,61 @@ class CameraWindow(QWidget):
         self.pcb_cad_button.clicked.connect(self._choose_pcb_cad)
         self.pcb_cad_info = QLabel('Load a closed PCB outline DXF / 载入闭合的 PCB 外形 DXF')
         self.pcb_cad_info.setWordWrap(True)
+        # Keep the manufacturing-layer choice available for unusual drawings,
+        # but present it as an advanced CAD option.
         self.pcb_layer_combo = QComboBox()
-        self.pcb_layer_combo.setToolTip('Select the DXF layer containing one closed board outline / 选择包含单一闭合板框的 DXF 图层')
+        self.pcb_layer_combo.setToolTip('Advanced: choose the DXF layer containing the closed board outline / 高级：选择闭合板框所在 DXF 图层')
         self.pcb_layer_combo.currentIndexChanged.connect(self._load_pcb_layer)
+        self.pcb_advanced_group = QGroupBox('Advanced CAD source / 高级 CAD 来源')
+        advanced_form = QFormLayout(self.pcb_advanced_group)
+        advanced_form.addRow(QLabel('Outline layer / 板框图层'), self.pcb_layer_combo)
+        self.pcb_advanced_group.setVisible(False)
+        self.pcb_advanced_toggle = QPushButton('Advanced CAD source… / 高级 CAD 来源…')
+        self.pcb_advanced_toggle.setCheckable(True)
+        self.pcb_advanced_toggle.toggled.connect(self.pcb_advanced_group.setVisible)
         self.pcb_intrinsics_button = QPushButton('Select matching camera intrinsics… / 选择匹配的相机内参…')
         self.pcb_intrinsics_button.clicked.connect(self._choose_pcb_intrinsics)
         self.pcb_intrinsics_info = QLabel('Intrinsics required for undistortion / 需要相机内参以进行去畸变')
         self.pcb_intrinsics_info.setWordWrap(True)
-        self.pcb_estimate_button = QPushButton('Estimate PCB pose from snapshot / 拍照估计 PCB 位姿')
+        self.pcb_sift_button = QPushButton('Select PCB SIFT template… / 选择 PCB SIFT 模板…')
+        self.pcb_sift_button.clicked.connect(self._choose_pcb_sift)
+        self.pcb_sift_info = QLabel('Optional: improves identity when fixture holes are obscured / 可选：夹具孔被遮挡时提高识别稳定性')
+        self.pcb_sift_info.setWordWrap(True)
+        self.pcb_sift_button.hide()
+        self.pcb_sift_info.hide()
+        self.pcb_anchor_editor_button = QPushButton('Register using probe pads… / 使用探针焊盘配准…')
+        self.pcb_anchor_editor_button.setToolTip(
+            'Pair at least two CAD probe-pad centers with the current image. This fit does not use fixture holes.'
+        )
+        self.pcb_anchor_editor_button.clicked.connect(self._open_anchor_editor)
+        self.pcb_anchor_info = QLabel(
+            'Use at least two matched probe pads. Fixture holes are shown as predictions only and do not gate the fit. '
+            '/ 至少匹配两个探针焊盘；夹具孔仅作预测显示，不参与配准校验。'
+        )
+        self.pcb_anchor_info.setWordWrap(True)
+        self.pcb_estimate_button = QPushButton(
+            'Automatic estimate (fixture circles)… / 自动估计（夹具孔）…'
+        )
         self.pcb_estimate_button.clicked.connect(self._request_pcb_pose)
+        # This legacy automatic path requires fixture-circle consensus. Keep
+        # its implementation for existing tests/diagnostics, but expose only
+        # the manually matched probe-pad path in the operator UI.
+        self.pcb_estimate_button.hide()
         self.pcb_resume_button = QPushButton('Resume live preview / 恢复实时预览')
         self.pcb_resume_button.clicked.connect(self._resume_pcb_preview)
         self.pcb_result = QLabel('Center: — · Rotation: —')
         self.pcb_result.setWordWrap(True)
         self.pcb_result.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        for widget in (self.pcb_cad_button, self.pcb_cad_info, self.pcb_layer_combo,
+        for widget in (self.pcb_cad_button, self.pcb_cad_info, self.pcb_advanced_toggle, self.pcb_advanced_group,
                        self.pcb_intrinsics_button, self.pcb_intrinsics_info,
-                       self.pcb_estimate_button, self.pcb_resume_button, self.pcb_result):
+                       self.pcb_sift_button, self.pcb_sift_info,
+                       self.pcb_anchor_editor_button, self.pcb_anchor_info,
+                       self.pcb_resume_button, self.pcb_result):
             pcb_form.addWidget(widget)
-        self.pcb_group.setToolTip('Pose uses the selected DXF outline and fixture-hole geometry. A camera-matched intrinsic profile is required.')
+        self.pcb_group.setToolTip(
+            'Probe-pad registration uses manually matched CAD/image centers. The automatic estimate button still uses '
+            'the separate fixture-circle detector. Camera-matched intrinsics are required for rectified probe registration.'
+        )
         self.crosshair = QCheckBox("Center crosshair / 中心十字线")
         self.crosshair.setChecked(preview_only)
         self.crosshair.toggled.connect(self._paint_preview)
@@ -532,6 +573,9 @@ class CameraWindow(QWidget):
                 self._set_pcb_cad(saved_cad, self._settings.value('pcb/layer', 'KEEPOUTLAYER', type=str))
             except Exception as exc:
                 self.pcb_cad_info.setText(f'Saved CAD could not be loaded: {exc}')
+        saved_sift = self._settings.value('pcb/sift_path', '', type=str)
+        if saved_sift and Path(saved_sift).is_file() and self._pcb_board is not None:
+            self._set_pcb_sift(saved_sift)
 
     def _submit(self, command, value=None):
         if self._busy or self._closing:
@@ -578,6 +622,19 @@ class CameraWindow(QWidget):
             else:
                 self._message(f"Camera {self.device_serial or '(unique device)'} not selected. Find cameras and select one manually. / 未找到指定相机，请手动选择。")
         elif self._startup_stage == 'open':
+            if self._is_open:
+                if self.startup_profile and self.profile_combo.findText(self.startup_profile) >= 0:
+                    self.profile_combo.setCurrentIndex(self.profile_combo.findText(self.startup_profile))
+                    self._startup_stage = 'profile'
+                    self._start_profile_operation('profile_load', self.startup_profile)
+                else:
+                    if self.startup_profile:
+                        self._message(f'Camera profile not found: {self.startup_profile}; using camera defaults')
+                    self._startup_stage = None
+                    self._submit('start')
+            else:
+                self._startup_stage = None
+        elif self._startup_stage == 'profile':
             self._startup_stage = None
             if self._is_open:
                 self._submit('start')
@@ -640,7 +697,8 @@ class CameraWindow(QWidget):
         initial = self._pcb_dxf_path or str(Path.home() / 'Downloads')
         path, _ = QFileDialog.getOpenFileName(
             self, 'Open PCB outline CAD / 打开 PCB 外形 CAD', initial,
-            'ASCII DXF (*.dxf);;All files (*)')
+            'ASCII DXF (*.dxf);;All files (*)',
+            options=QFileDialog.DontUseNativeDialog)
         if path:
             try:
                 self._set_pcb_cad(path)
@@ -677,6 +735,11 @@ class CameraWindow(QWidget):
             from .cad import load_board
             board = load_board(self._pcb_dxf_path, layer)
             self._pcb_board = board
+            # A reference encodes CAD identity and must be revalidated when a
+            # new drawing is selected; discard any in-memory old-board match.
+            self._pcb_sift_reference = None
+            self._pcb_sift_path = ''
+            self.pcb_sift_info.setText('Optional: improves identity when fixture holes are obscured / 可选：夹具孔被遮挡时提高识别稳定性')
             self._settings.setValue('pcb/dxf_path', self._pcb_dxf_path)
             self._settings.setValue('pcb/layer', layer)
             self._pcb_overlay_frame = None
@@ -707,7 +770,8 @@ class CameraWindow(QWidget):
             initial = saved
         path, _ = QFileDialog.getOpenFileName(
             self, 'Select fitted camera intrinsics / 选择已拟合的相机内参', initial,
-            'Fitted intrinsics (intrinsics.json camera-intrinsics.json);;JSON (*.json)')
+            'Fitted intrinsics (intrinsics.json camera-intrinsics.json);;JSON (*.json)',
+            options=QFileDialog.DontUseNativeDialog)
         if path:
             try:
                 self._set_pcb_intrinsics(path)
@@ -715,7 +779,100 @@ class CameraWindow(QWidget):
                 self._pcb_intrinsics = None
                 self.pcb_intrinsics_info.setText(f'Intrinsics rejected: {exc}')
                 self._message(f'PCB pose intrinsics rejected: {exc}')
-                self._update_controls()
+
+    def _choose_pcb_sift(self):
+        initial = self._pcb_sift_path or str(Path.home() / '.local/share/pickplace-workbench/pcb-templates')
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Select PCB SIFT template / 选择 PCB SIFT 模板', initial,
+            'SIFT templates (*.npz);;All files (*)', options=QFileDialog.DontUseNativeDialog)
+        if path:
+            self._set_pcb_sift(path)
+
+    def _set_pcb_sift(self, path):
+        try:
+            from .registration import SIFTReference
+            if self._pcb_board is None:
+                raise ValueError('Load the matching PCB CAD first')
+            reference = SIFTReference.load(path, self._pcb_board)
+            self._pcb_sift_reference = reference
+            self._pcb_sift_path = str(Path(path).resolve())
+            self._settings.setValue('pcb/sift_path', self._pcb_sift_path)
+            self.pcb_sift_info.setText(f'{Path(path).name} · {len(reference.points)} PCB features')
+            self._message(f'PCB SIFT template loaded: {path}')
+        except Exception as exc:
+            self._pcb_sift_reference = None
+            self.pcb_sift_info.setText(f'SIFT template rejected: {exc}')
+            self._message(f'PCB SIFT template rejected: {exc}')
+        self._update_controls()
+
+    def _open_anchor_editor(self):
+        if not self._pcb_dxf_path:
+            self._message('Open PCB CAD before registering probe pads')
+            return
+        try:
+            from tools.select_pcb_holes import HoleSelector
+            if self._anchor_editor_image is not None:
+                self._anchor_editor_image.close()
+            editor = HoleSelector(str(self._pcb_dxf_path), snapshot_callback=self.capture_snapshot,
+                                  intrinsics=self._pcb_intrinsics,
+                                  initial_layer=self.pcb_layer_combo.currentText() or 'KEEPOUTLAYER')
+            editor.setWindowTitle('PCB probe-pad registration / PCB 探针焊盘配准')
+            if self._pcb_sift_reference is not None:
+                editor.sift_reference = self._pcb_sift_reference
+                editor.template_matrix = self._pcb_sift_reference.cad_to_reference.copy()
+                editor.save_reference_button.setEnabled(True)
+                editor.clear_reference_button.setEnabled(True)
+                editor.reference_label.setText(
+                    f'SIFT reference loaded: {len(self._pcb_sift_reference.points)} PCB features'
+                )
+            editor.probe_pose_ready.connect(self._pcb_probe_registration_succeeded)
+            editor.sift_reference_ready.connect(self._set_pcb_sift_reference)
+            self.snapshot_ready.connect(editor.load_camera_frame)
+            editor.destroyed.connect(lambda *_: self._clear_anchor_editor(editor))
+            editor.show()
+            editor.raise_()
+            editor.activateWindow()
+            self._anchor_editor_image = editor
+            self.pcb_anchor_info.setText(
+                'Editor open: pair at least two CAD probe-pad centers with centers in the captured image, then register. '
+                '/ 编辑器已打开：至少匹配两个 CAD 探针焊盘与图像中心，然后执行配准。'
+            )
+        except Exception as exc:
+            self._message(f'Cannot open probe-pad registration editor: {exc}')
+
+    @Slot(object)
+    def _pcb_probe_registration_succeeded(self, payload):
+        """Use the editor's verified probe-only transform as the current PCB pose."""
+        if self._closing or self._pcb_board is None:
+            return
+        if payload.get('sift_reference') is not None:
+            self._pcb_sift_reference = payload['sift_reference']
+        try:
+            from .pose_estimation import draw_pose_overlay, pose_from_matrix
+            result = pose_from_matrix(payload['image'], self._pcb_board, payload['matrix'],
+                                      payload.get('diagnostics'))
+            result['overlay'] = draw_pose_overlay(result['image'], self._pcb_board, result)
+        except Exception as exc:
+            self._pcb_pose_failed(f'Probe-pad pose result could not be displayed: {exc}')
+            return
+        self._pcb_pose_succeeded(result)
+        self.pcb_anchor_info.setText(
+            f"Probe-only pose accepted: {result['diagnostics'].get('probe_pair_count', 0)} matched pads; "
+            f"fit RMS {result['diagnostics'].get('probe_fit_rms_px', 0.):.2f} px. Fixture holes were not checked."
+        )
+
+    @Slot(object)
+    def _set_pcb_sift_reference(self, reference):
+        """Keep a taught/loaded SIFT template available to the next editor session."""
+        self._pcb_sift_reference = reference
+
+    def _clear_anchor_editor(self, editor):
+        try:
+            self.snapshot_ready.disconnect(editor.load_camera_frame)
+        except (TypeError, RuntimeError):
+            pass
+        if self._anchor_editor_image is editor:
+            self._anchor_editor_image = None
 
     def _set_pcb_intrinsics(self, path):
         from .planar_affine import CameraIntrinsics
@@ -773,7 +930,8 @@ class CameraWindow(QWidget):
         if not self._pcb_pose_pending or self._closing:
             return
         self._pcb_pose_pending = False
-        self._pcb_pose_job = PcbPoseJob(frame.copy(), self._pcb_board, self._pcb_intrinsics, self)
+        self._pcb_pose_job = PcbPoseJob(frame.copy(), self._pcb_board, self._pcb_intrinsics,
+                                        self._pcb_sift_reference, self)
         self._pcb_pose_job.succeeded.connect(self._pcb_pose_succeeded)
         self._pcb_pose_job.failed.connect(self._pcb_pose_failed)
         self._pcb_pose_job.finished.connect(self._pcb_pose_finished)
@@ -791,14 +949,26 @@ class CameraWindow(QWidget):
                                      QImage.Format_RGB888).copy()
         self._paint_preview()
         details = result['diagnostics']
-        self.pcb_result.setText(
-            f"CAD area center: {result['center_mm'][0]:.2f}, {result['center_mm'][1]:.2f} mm from DXF origin\n"
-            f"Image center: {result['center_px'][0]:.1f}, {result['center_px'][1]:.1f} px\n"
-            f"CAD +X rotation: {result['angle_deg']:+.2f}° (clockwise in image)\n"
-            f"Scale: {result['scale_px_per_mm']:.3f} px/mm · method: {details.get('method', 'CAD contour')}\n"
-            f"Contour support: {details.get('contour_support', 0.)*100:.1f}% · "
-            f"visible: {details.get('contour_visible', 0.)*100:.1f}% · "
-            f"fit time: {details.get('coarse_ms', 0.):.0f} ms")
+        method = details.get('method', 'CAD contour')
+        lines = [
+            f"CAD area center: {result['center_mm'][0]:.2f}, {result['center_mm'][1]:.2f} mm from DXF origin",
+            f"Image center: {result['center_px'][0]:.1f}, {result['center_px'][1]:.1f} px",
+            f"CAD +X rotation: {result['angle_deg']:+.2f}° (clockwise in image)",
+            f"Scale: {result['scale_px_per_mm']:.3f} px/mm · method: {method}",
+        ]
+        if method == 'manual probe-pad pairs':
+            lines.append(
+                f"Probe pairs: {details.get('probe_pair_count', 0)} · fit RMS: "
+                f"{details.get('probe_fit_rms_px', 0.):.2f} px · fixture holes not used"
+            )
+        else:
+            lines.append(
+                f"Fixture circles: {details.get('fixture_support_count', 0)} · "
+                f"Contour support: {details.get('contour_support', 0.)*100:.1f}% · "
+                f"visible: {details.get('contour_visible', 0.)*100:.1f}% · "
+                f"fit time: {details.get('coarse_ms', 0.):.0f} ms"
+            )
+        self.pcb_result.setText('\n'.join(lines))
         self._message(f"PCB pose estimated from undistorted native frame: center=({result['center_px'][0]:.1f}, "
                        f"{result['center_px'][1]:.1f}) px, angle={result['angle_deg']:+.2f}°; "
                        f"{details.get('method', 'CAD contour')}")
@@ -865,6 +1035,7 @@ class CameraWindow(QWidget):
         self.intrinsic_button.setEnabled(enabled and self._is_open)
         self.planar_button.setEnabled(enabled and self._is_open)
         self.pcb_intrinsics_button.setEnabled(enabled and self._is_open)
+        self.pcb_sift_button.setEnabled(enabled and self._pcb_board is not None)
         self.pcb_cad_button.setEnabled(enabled and not self._pcb_pose_pending and self._pcb_pose_job is None)
         self.pcb_layer_combo.setEnabled(bool(self._pcb_dxf_path) and not self._pcb_pose_pending and self._pcb_pose_job is None)
         self.pcb_estimate_button.setEnabled(bool(enabled and self._is_open and self._pcb_board is not None

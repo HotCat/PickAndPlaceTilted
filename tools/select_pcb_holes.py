@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -41,11 +43,19 @@ DEFAULT_IMAGE = "/home/hotcat/Downloads/uploadPCB/Image_20261109165458976.bmp"
 SLOT_NAMES = ("A1", "A2", "A3", "A4")
 SLOT_COLORS = ("#e4572e", "#2e86de", "#2a9d65", "#b04acb")
 REGISTRATION_RECIPE = (
-    "H98 recipe: estimate pose from fixture circles and the visible CAD contour, "
-    "or use a taught SIFT camera reference. "
-    "Fit the selected A1–A4 holes with strong detections, plus paired probe pads. "
-    "Requires all four CAD slots. Timing excludes image loading and drawing."
+    "Probe-pad registration: pair at least two distinct CAD probe-pad centers with "
+    "their centers in this image. The fit uses only those probe pairs; fixture holes "
+    "are predictions for visual reference and never gate or adjust the fit."
 )
+
+
+def default_template_path(cad_path: Path, suffix: str) -> Path:
+    """Return a CAD-specific default location for reusable vision templates."""
+    data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+    safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "-", cad_path.stem).strip("-.") or "board"
+    directory = data_home / "pickplace-workbench" / "pcb-templates"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / f"{safe_stem}{suffix}"
 
 
 class CADCanvas(QWidget):
@@ -56,7 +66,7 @@ class CADCanvas(QWidget):
         super().__init__(parent)
         self.setMinimumSize(560, 420)
         self.setMouseTracking(True)
-        self.setToolTip("Left-click a hole to assign it to the active anchor slot")
+        self.setToolTip("Use Pair a probe pad, then click CAD and image centers")
         self.board: BoardModel | None = None
         self.assignments: dict[int, int] = {}
         self.active_slot = 0
@@ -295,7 +305,11 @@ class CameraImageCanvas(QWidget):
 
 
 class HoleSelector(QMainWindow):
-    def __init__(self, initial_path: str | None = None, initial_image: str | None = None):
+    probe_pose_ready = Signal(object)
+    sift_reference_ready = Signal(object)
+
+    def __init__(self, initial_path: str | None = None, initial_image: str | None = None,
+                 snapshot_callback=None, intrinsics=None, initial_layer="KEEPOUTLAYER"):
         super().__init__()
         self.setWindowTitle("PCB Fixture Hole Selector")
         self.resize(1500, 780)
@@ -307,8 +321,15 @@ class HoleSelector(QMainWindow):
         self.source_bgr_image: np.ndarray | None = None
         self.camera_window = None
         self._closing_after_camera = False
+        self.snapshot_callback = snapshot_callback
+        self.intrinsics = intrinsics
+        self.initial_layer = initial_layer
         self.sift_reference = None
         self.last_registration_matrix = None
+        # The last verified CAD-to-image transform is a reusable seed for a
+        # subsequent camera frame. It is intentionally kept when the image is
+        # replaced; only the per-frame measurements are cleared.
+        self.template_matrix = None
         self.extra_anchors = []
         self.pending_feature: int | None = None
         self.canvas = CADCanvas(self)
@@ -336,6 +357,9 @@ class HoleSelector(QMainWindow):
         self.load_recipe_button.clicked.connect(self.load_recipe_dialog)
         self.open_image_button = QPushButton("Open camera image…")
         self.open_image_button.clicked.connect(self.open_image_dialog)
+        self.capture_camera_button = QPushButton("Capture current camera frame")
+        self.capture_camera_button.clicked.connect(self._capture_camera_frame)
+        self.capture_camera_button.setVisible(snapshot_callback is not None)
         self.camera_button = QPushButton("Hikvision camera…")
         self.camera_button.clicked.connect(self.show_camera_window)
         self.register_button = QPushButton("Register CAD to image")
@@ -345,23 +369,38 @@ class HoleSelector(QMainWindow):
         self.recipe_label = QLabel(REGISTRATION_RECIPE)
         self.recipe_label.setWordWrap(True)
         self.recipe_label.setMaximumWidth(330)
-        self.reference_label = QLabel("SIFT reference: none (using holes + contour)")
+        self.reference_label = QLabel("SIFT reference: none. Register first, then Teach to create one in memory.")
         self.reference_label.setWordWrap(True)
         self.reference_label.setMaximumWidth(330)
-        self.teach_reference_button = QPushButton("Teach SIFT from verified overlay")
+        self.teach_reference_button = QPushButton("Teach SIFT from verified overlay (create in memory)")
+        self.teach_reference_button.setToolTip(
+            "Creates the SIFT template in memory from the current verified overlay; it does not create a file."
+        )
         self.teach_reference_button.setEnabled(False)
         self.teach_reference_button.clicked.connect(self.teach_sift_reference)
-        self.save_reference_button = QPushButton("Save SIFT reference…")
+        self.save_reference_button = QPushButton("Save SIFT reference .npz…")
+        self.save_reference_button.setToolTip(
+            "Writes the in-memory SIFT template to an .npz file. Teach first."
+        )
         self.save_reference_button.setEnabled(False)
         self.save_reference_button.clicked.connect(self.save_sift_dialog)
-        self.load_reference_button = QPushButton("Load SIFT reference…")
+        self.load_reference_button = QPushButton("Load SIFT reference .npz…")
+        self.load_reference_button.setToolTip(
+            "Reads a previously saved .npz SIFT template and restores its reference pose."
+        )
         self.load_reference_button.clicked.connect(self.load_sift_dialog)
-        self.clear_reference_button = QPushButton("Clear SIFT reference")
+        self.clear_reference_button = QPushButton("Clear SIFT reference (keep probe recipe)")
+        self.clear_reference_button.setToolTip(
+            "Removes the SIFT template from memory. CAD probe-pad selections and the verified overlay remain."
+        )
+        self.clear_reference_button.setEnabled(False)
         self.clear_reference_button.clicked.connect(self.clear_sift_reference)
-        self.selection_help = QLabel("Select A1–A4 in the CAD view, then click Register CAD to image.")
+        self.selection_help = QLabel(
+            "Pair at least two distinct CAD probe pads with their centers in the image, then register."
+        )
         self.selection_help.setWordWrap(True)
         self.selection_help.setMaximumWidth(330)
-        self.add_extra_button = QPushButton("Add probe-pad anchor")
+        self.add_extra_button = QPushButton("Pair a probe pad")
         self.add_extra_button.setCheckable(True)
         self.add_extra_button.toggled.connect(self._toggle_extra_selection)
         self.extra_anchor_list = QListWidget()
@@ -369,9 +408,17 @@ class HoleSelector(QMainWindow):
         self.remove_extra_button = QPushButton("Remove selected pair")
         self.remove_extra_button.clicked.connect(self.remove_extra_anchor)
 
+        # The four fixture-hole slots remain hidden. Probe selections and SIFT
+        # references are the reusable template controls for this workflow.
+        self.save_button.setText("Save anchor recipe…")
+        self.load_recipe_button.setText("Load anchor recipe…")
+        for widget in (self.slot_combo, self.assignment_list, self.clear_button):
+            widget.hide()
+
         controls = QVBoxLayout()
         controls.addWidget(self.open_button)
         controls.addWidget(self.open_image_button)
+        controls.addWidget(self.capture_camera_button)
         controls.addWidget(self.camera_button)
         controls.addWidget(self.register_button)
         controls.addWidget(self.runtime_label)
@@ -383,19 +430,29 @@ class HoleSelector(QMainWindow):
         reference_buttons.addWidget(self.load_reference_button)
         controls.addLayout(reference_buttons)
         controls.addWidget(self.clear_reference_button)
-        controls.addWidget(QLabel("Assign clicked hole to"))
-        controls.addWidget(self.slot_combo)
-        controls.addWidget(self.assignment_list, 1)
-        controls.addWidget(QLabel("Additional matched anchors"))
+        self.sift_workflow_info = QLabel(
+            "SIFT workflow: 1) Register CAD to image → 2) Teach creates an in-memory template → "
+            "3) Save writes the .npz file. Load restores a saved .npz on a later session."
+        )
+        self.sift_workflow_info.setWordWrap(True)
+        controls.addWidget(self.sift_workflow_info)
+        recipe_buttons = QHBoxLayout()
+        recipe_buttons.addWidget(self.save_button)
+        recipe_buttons.addWidget(self.load_recipe_button)
+        controls.addLayout(recipe_buttons)
+        self.template_storage_info = QLabel(
+            "Anchor recipe saves CAD probe-pad identities. SIFT reference saves image features + the verified pose. "
+            "Defaults: ~/.local/share/pickplace-workbench/pcb-templates/"
+        )
+        self.template_storage_info.setWordWrap(True)
+        controls.addWidget(self.template_storage_info)
+        controls.addWidget(QLabel("Probe-pad pairs (at least two)"))
         controls.addWidget(self.add_extra_button)
         controls.addWidget(self.selection_help)
         controls.addWidget(self.extra_anchor_list)
         controls.addWidget(self.remove_extra_button)
         controls.addWidget(self.fit_button)
-        controls.addWidget(self.clear_button)
         controls.addWidget(self.clear_all_button)
-        controls.addWidget(self.save_button)
-        controls.addWidget(self.load_recipe_button)
 
         views = QSplitter(Qt.Horizontal)
         views.addWidget(self.canvas)
@@ -418,7 +475,7 @@ class HoleSelector(QMainWindow):
         self.setCentralWidget(container)
         self.statusBar().showMessage("No CAD loaded")
         if initial_path:
-            self.load_path(initial_path)
+            self.load_path(initial_path, self.initial_layer)
         if initial_image:
             self.load_image(initial_image)
 
@@ -437,6 +494,15 @@ class HoleSelector(QMainWindow):
         if path:
             self.load_image(path)
 
+    def _capture_camera_frame(self):
+        if self.snapshot_callback is None:
+            return
+        try:
+            self.snapshot_callback()
+            self.selection_help.setText('Capturing a fresh native camera frame…')
+        except Exception as exc:
+            self.selection_help.setText(f'Camera capture unavailable: {exc}')
+
     def load_image(self, path):
         image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
         if image is None:
@@ -450,6 +516,8 @@ class HoleSelector(QMainWindow):
     def _set_source_image(self, image, source, path=None):
         if image.dtype != np.uint8 or image.ndim not in (2, 3) or (image.ndim == 3 and image.shape[2] != 3):
             raise ValueError("Expected an 8-bit monochrome or BGR camera image")
+        if self.intrinsics is not None:
+            image = self.intrinsics.undistort_image(image)
         self.source_bgr_image = (cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy())
         self.gray_image = cv2.cvtColor(self.source_bgr_image, cv2.COLOR_BGR2GRAY)
         self.image_path = path
@@ -470,7 +538,8 @@ class HoleSelector(QMainWindow):
         self.image_canvas.set_bgr_image(self.source_bgr_image)
         self.invalidate_registration()
         self.selection_help.setText(
-            f"Kept {len(self.extra_anchors)} CAD probe selections. Click Register to locate them in this image."
+            f"Kept {len(self.extra_anchors)} CAD probe selections and the verified template. "
+            "Click Register to locate them in this image."
         )
         self.canvas.update()
         self.statusBar().showMessage(f"Loaded {source} | click Register CAD to image when ready")
@@ -501,14 +570,15 @@ class HoleSelector(QMainWindow):
             return
         event.accept()
 
-    def load_path(self, path):
+    def load_path(self, path, layer="KEEPOUTLAYER"):
         try:
-            board = load_board(path)
+            board = load_board(path, layer)
         except Exception as exc:
             QMessageBox.critical(self, "Could not load CAD", str(exc))
             return
         self.board = board
         self.cad_path = Path(path)
+        self.template_matrix = None
         self.clear_sift_reference()
         self.extra_anchors.clear()
         self.pending_feature = None
@@ -518,15 +588,12 @@ class HoleSelector(QMainWindow):
         self.add_extra_button.setChecked(False)
         self.canvas.set_board(board)
         self.update_assignments()
-        self.statusBar().showMessage(f"Loaded {self.cad_path.name} | 0/4 anchors")
+        self.statusBar().showMessage(f"Loaded {self.cad_path.name} · {layer} | 0/4 anchors")
 
     def invalidate_registration(self):
         self.last_registration_matrix = None
         self.teach_reference_button.setEnabled(False)
-        self.register_button.setEnabled(
-            self.board is not None and self.gray_image is not None
-            and len(self.canvas.assignments) == 4
-        )
+        self._update_registration_button_state()
         self.runtime_label.setText("Vision algorithm: — (click Register)")
         self.recipe_label.setText(REGISTRATION_RECIPE)
         if self.gray_image is not None:
@@ -541,51 +608,67 @@ class HoleSelector(QMainWindow):
             self.image_canvas.set_bgr_image(preview)
 
     def run_registration(self):
+        """Fit CAD pose from probe pairs, using manual clicks or saved templates.
+
+        A saved SIFT reference relocates the prior pose on a new frame. If that
+        cannot be taught or matched, the last verified matrix still seeds local
+        probe-circle refinement. Fixture holes never gate or adjust this fit.
+        """
         if self.board is None or self.gray_image is None:
             return
-        if len(self.canvas.assignments) != 4:
-            self.selection_help.setText("Assign all four CAD fixture holes to A1–A4 before registering.")
-            return
-        started = time.perf_counter()
-        diagnostics = {}
-        try:
-            anchor_image, observed, detected, weak, hole_residuals, candidate_count = (
-                detect_anchor_centers(self.gray_image, self.board,
-                                      reference=self.sift_reference, diagnostics=diagnostics)
+        manual = [anchor for anchor in self.extra_anchors
+                  if anchor.get("clicked_image_px") is not None]
+        paired = list(self.extra_anchors) if len(manual) < 2 else manual
+        if len(paired) < 2:
+            self.selection_help.setText(
+                "Pair at least two distinct probe pads in CAD and image. Fixture-hole assignments are not used."
             )
-            selected = [self.canvas.assignments[slot] for slot in range(4)]
-            supported = [i for i in selected if detected[i] and not weak[i] and observed[i] is not None]
-            if len(supported) < 3:
-                raise ValueError("Fewer than three selected fixture holes have strong image detections")
-            cad_points = [self.board.holes[i] for i in supported]
-            image_points = [observed[i] for i in supported]
-            base_count = len(cad_points)
-            base_params, _ = fit_similarity(cad_points, image_points)
-            a, b = base_params[0] * np.cos(base_params[1]), base_params[0] * np.sin(base_params[1])
-            base_matrix = np.array([[a, b], [b, -a]])
-            used_extra = []
-            for anchor in self.extra_anchors:
+            return
+
+        started = time.perf_counter()
+        try:
+            cad_points = np.asarray([anchor["cad_center"] for anchor in paired], dtype=np.float64)
+            if len(manual) >= 2:
+                seed_points = np.asarray([anchor["clicked_image_px"] for anchor in paired], dtype=np.float64)
+                initial_params, _ = fit_similarity(cad_points, seed_points)
+                seed_matrix = pose_matrix(initial_params)
+                seed_source = "manual probe clicks"
+            elif self.sift_reference is not None:
+                try:
+                    seed_matrix, sift_info = self.sift_reference.estimate(self.gray_image, self.board)
+                    seed_source = f"saved SIFT template ({sift_info.get('sift_inliers', 0)} inliers)"
+                except (ValueError, cv2.error) as exc:
+                    if self.template_matrix is None:
+                        raise ValueError(f"Saved probe template could not match this frame: {exc}") from exc
+                    seed_matrix = np.asarray(self.template_matrix, dtype=np.float64)
+                    seed_source = f"last verified pose (SIFT unavailable: {exc})"
+            elif self.template_matrix is not None:
+                seed_matrix = np.asarray(self.template_matrix, dtype=np.float64)
+                seed_source = "last verified pose"
+            else:
+                raise ValueError("Pair at least two probe pads in the first image before capturing a new frame")
+            scale = float(np.linalg.norm(seed_matrix[:, 0]))
+
+            image_points = []
+            for anchor in paired:
                 feature = self.board.circle_features[anchor["feature_index"]]
-                clicked = anchor["clicked_image_px"]
-                seed = (base_matrix @ feature.center + base_params[2:]
-                        if clicked is None else np.asarray(clicked, dtype=np.float64))
-                inside = 0 <= seed[0] < self.gray_image.shape[1] and 0 <= seed[1] < self.gray_image.shape[0]
-                refined = (_local_circle_center(self.gray_image, seed, feature.radius * base_params[0])
+                clicked = anchor.get("clicked_image_px")
+                predicted = np.asarray(anchor["cad_center"], dtype=np.float64) @ seed_matrix[:, :2].T + seed_matrix[:, 2]
+                seed = predicted if clicked is None else np.asarray(clicked, dtype=np.float64)
+                inside = (0 <= seed[0] < self.gray_image.shape[1]
+                          and 0 <= seed[1] < self.gray_image.shape[0])
+                refined = (_local_circle_center(self.gray_image, seed, feature.radius * scale)
                            if inside else None)
-                image_point = clicked if refined is None else refined
+                point = (np.asarray(clicked, dtype=np.float64) if clicked is not None
+                         else (np.asarray(refined, dtype=np.float64) if refined is not None else predicted))
                 anchor.pop("residual_px", None)
-                if image_point is None:
-                    anchor["image_center_px"] = None
-                    anchor["refined"] = False
-                    anchor["status"] = "not found; excluded"
-                    continue
-                anchor["image_center_px"] = np.asarray(image_point, dtype=np.float64)
+                anchor["image_center_px"] = point.copy()
                 anchor["refined"] = refined is not None
-                anchor["status"] = "detected" if refined is not None else "manual click"
-                used_extra.append(anchor)
-                cad_points.append(anchor["cad_center"])
-                image_points.append(image_point)
-            cad_points = np.asarray(cad_points, dtype=np.float64)
+                anchor["status"] = ("probe pad detected" if refined is not None else
+                                     ("manual probe-pad center" if clicked is not None else
+                                      "template prediction"))
+                image_points.append(point)
+
             image_points = np.asarray(image_points, dtype=np.float64)
             params, fitted = fit_similarity(cad_points, image_points)
             scale, angle = params[:2]
@@ -593,9 +676,9 @@ class HoleSelector(QMainWindow):
             matrix = scale * np.array([[c, s], [s, -c]])
             translation = fitted.mean(axis=0) - cad_points.mean(axis=0) @ matrix.T
             projected_holes = self.board.holes @ matrix.T + translation
-            projected_extra = cad_points[base_count:] @ matrix.T + translation
+            projected_probe_centers = cad_points @ matrix.T + translation
             fit_residuals = np.linalg.norm(fitted - image_points, axis=1)
-            for anchor, residual in zip(used_extra, fit_residuals[base_count:]):
+            for anchor, residual in zip(paired, fit_residuals):
                 anchor["residual_px"] = float(residual)
             elapsed_ms = (time.perf_counter() - started) * 1000.0
         except Exception as exc:
@@ -612,51 +695,51 @@ class HoleSelector(QMainWindow):
         for segment in self.board.outline:
             points = (segment @ matrix.T + translation).round().astype(np.int32)
             cv2.polylines(overlay, [points], False, (30, 230, 55), 2, cv2.LINE_AA)
+        # Fixture holes are shown as CAD predictions only; they are not measured
+        # and are never used as a consistency check or fitting constraint.
         for i, (point, radius) in enumerate(zip(projected_holes, self.board.radii)):
             center = tuple(np.round(point).astype(int))
             cv2.circle(overlay, center, max(2, round(radius * scale)), (255, 160, 0), 2, cv2.LINE_AA)
-            cv2.drawMarker(overlay, center, (0, 0, 255), cv2.MARKER_CROSS, 14, 2)
-            slot = selected.index(i)
-            cv2.putText(overlay, SLOT_NAMES[slot], (center[0] + 8, center[1] - 8),
-                        cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 0, 255), 2, cv2.LINE_AA)
-        for anchor, predicted, observed_point in zip(used_extra, projected_extra, image_points[base_count:]):
-            i = next(i for i, item in enumerate(self.extra_anchors) if item is anchor)
+            cv2.drawMarker(overlay, center, (0, 0, 255), cv2.MARKER_CROSS, 10, 1)
+            cv2.putText(overlay, f"H{i + 1}*", (center[0] + 6, center[1] - 6),
+                        cv2.FONT_HERSHEY_SIMPLEX, .42, (0, 0, 255), 1, cv2.LINE_AA)
+        for index, (anchor, predicted, observed_point) in enumerate(
+                zip(paired, projected_probe_centers, image_points)):
             predicted_center = tuple(np.round(predicted).astype(int))
             observed_center = tuple(np.round(observed_point).astype(int))
             cv2.circle(overlay, predicted_center, 7, (0, 255, 255), 1, cv2.LINE_AA)
             cv2.drawMarker(overlay, observed_center, (255, 255, 0), cv2.MARKER_TILTED_CROSS, 18, 2)
             cv2.line(overlay, predicted_center, observed_center, (255, 255, 0), 1, cv2.LINE_AA)
-            cv2.putText(overlay, f"P{i + 1}", (observed_center[0] + 8, observed_center[1] - 8),
+            cv2.putText(overlay, f"P{index + 1}", (observed_center[0] + 8, observed_center[1] - 8),
                         cv2.FONT_HERSHEY_SIMPLEX, .55, (255, 255, 0), 2, cv2.LINE_AA)
         self.image_canvas.set_bgr_image(overlay)
         self.last_registration_matrix = pose_matrix(params)
+        self.template_matrix = self.last_registration_matrix.copy()
         self.teach_reference_button.setEnabled(True)
         self.update_extra_anchor_list()
         self.canvas.update()
-        matched_count = sum(bool(value) for value in detected)
-        weak_count = sum(bool(value) for value in weak)
         self.runtime_label.setText(f"Vision algorithm: {elapsed_ms:.1f} ms")
+        rms = float(np.sqrt(np.mean(fit_residuals ** 2)))
         self.recipe_label.setText(
-            f"Coarse: {diagnostics.get('method', 'fixture circles')}. "
-            f"H98 recipe: {base_count}/4 selected fixture-hole detections used "
-            f"(weak or missing holes excluded), plus {len(used_extra)}/{len(self.extra_anchors)} probe pairs. "
-            f"Scale {scale:.3f} px/mm; angle {np.degrees(angle):.4f}°. "
-            "Timing excludes image loading and drawing."
+            f"Probe-pad fit: {len(paired)} pairs using {seed_source}; fixture-hole detections were not used. "
+            f"Hole centers marked * are predictions. "
+            f"Scale {scale:.3f} px/mm; angle {np.degrees(angle):.4f}°; pair-fit RMS {rms:.2f} px."
         )
-        if "contour_support" in diagnostics:
-            self.recipe_label.setText(
-                self.recipe_label.text() + f" Visible contour edge support: {diagnostics['contour_support']:.0%}."
-            )
-        if "sift_rejection" in diagnostics:
-            self.recipe_label.setText(self.recipe_label.text() + f" SIFT fallback: {diagnostics['sift_rejection']}.")
         self.statusBar().showMessage(
-            f"Registered {self.cad_path.name} to {self.image_source} | "
-            f"{candidate_count} image candidates, {matched_count}/4 centers supported "
-            f"({weak_count} weak) | "
-            f"{len(used_extra)}/{len(self.extra_anchors)} probe anchors used "
-            f"({sum(bool(a.get('refined')) for a in self.extra_anchors)} refined) | "
-            f"anchor residual {np.sqrt(np.mean(fit_residuals ** 2)):.2f} px"
+            f"Registered {self.cad_path.name} to {self.image_source} | probe-only fit using "
+            f"{len(paired)} pairs ({sum(bool(a.get('refined')) for a in paired)} locally refined) | "
+            f"pair-fit RMS {rms:.2f} px"
         )
+        self.probe_pose_ready.emit({
+            "matrix": self.last_registration_matrix.copy(),
+            "image": self.source_bgr_image.copy(),
+            "sift_reference": self.sift_reference,
+            "diagnostics": {
+                "method": "manual probe-pad pairs",
+                "probe_pair_count": len(paired),
+                "probe_fit_rms_px": rms,
+            },
+        })
 
     def teach_sift_reference(self):
         if self.last_registration_matrix is None:
@@ -667,19 +750,46 @@ class HoleSelector(QMainWindow):
             QMessageBox.warning(self, "Could not teach SIFT reference", str(exc))
             return
         self.sift_reference = reference
+        self.template_matrix = self.last_registration_matrix.copy()
         self.save_reference_button.setEnabled(True)
+        self.clear_reference_button.setEnabled(True)
         self.reference_label.setText(f"SIFT reference taught: {len(reference.points)} PCB features. Retained across images.")
+        self.sift_reference_ready.emit(reference)
         self.statusBar().showMessage("SIFT reference taught from this overlay. Verify the overlay before teaching.")
 
     def clear_sift_reference(self):
+        had_overlay = self.last_registration_matrix is not None
         self.sift_reference = None
         self.save_reference_button.setEnabled(False)
-        self.reference_label.setText("SIFT reference: none (using holes + contour)")
+        self.clear_reference_button.setEnabled(False)
+        self.reference_label.setText(
+            "SIFT reference cleared. Teach is available from the current verified overlay; probe recipe is unchanged."
+            if had_overlay or self.template_matrix is not None
+            else "SIFT reference: none. Register first, then Teach to create one in memory."
+        )
+        # Clearing SIFT must not discard the verified overlay or disable Teach.
+        # The last pose remains a non-SIFT fallback for a nearby camera frame.
+        self.teach_reference_button.setEnabled(had_overlay)
+        self._update_registration_button_state()
+        self.sift_reference_ready.emit(None)
+
+    def _update_registration_button_state(self):
+        """Enable registration when probe CAD identities and a usable seed exist."""
+        paired_probe_count = len(self.extra_anchors)
+        has_template = self.template_matrix is not None or self.sift_reference is not None
+        self.register_button.setEnabled(
+            self.board is not None and self.gray_image is not None and paired_probe_count >= 2
+            and (has_template or sum(anchor.get("clicked_image_px") is not None
+                                     for anchor in self.extra_anchors) >= 2)
+        )
 
     def save_sift_dialog(self):
         if self.sift_reference is None:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save SIFT reference", "pcb_sift.npz", "SIFT reference (*.npz)")
+        default = default_template_path(self.cad_path, "_sift.npz")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save SIFT reference", str(default), "SIFT reference (*.npz)"
+        )
         if path:
             try:
                 self.sift_reference.save(path)
@@ -695,26 +805,30 @@ class HoleSelector(QMainWindow):
         if path:
             try:
                 self.sift_reference = SIFTReference.load(path, self.board)
+                self.template_matrix = self.sift_reference.cad_to_reference.copy()
                 self.save_reference_button.setEnabled(True)
+                self.clear_reference_button.setEnabled(True)
                 self.reference_label.setText(f"SIFT reference loaded: {len(self.sift_reference.points)} PCB features")
+                self.invalidate_registration()
+                self.sift_reference_ready.emit(self.sift_reference)
             except (OSError, ValueError, KeyError, cv2.error) as exc:
                 QMessageBox.warning(self, "Could not load SIFT reference", str(exc))
 
     def _toggle_extra_selection(self, enabled):
         self.canvas.selecting_feature = enabled
         if enabled:
-            self.canvas.setToolTip("Click a CAD circle center to start a matched anchor pair")
+            self.canvas.setToolTip("Click a CAD probe-pad center to start a pair")
             if self.pending_feature is not None:
                 self.selection_help.setText(
                     f"C{self.pending_feature + 1} selected. Click its matching center in the camera image."
                 )
             else:
-                self.selection_help.setText("Click a CAD circle (C1, C2, …), then its matching center in the camera image.")
+                self.selection_help.setText("Click a CAD probe-pad center, then the matching center in the image.")
         else:
             self.canvas.pending_feature = None
             self.pending_feature = None
             self.canvas.setToolTip("Left-click a hole to assign it to the active anchor slot")
-            self.selection_help.setText("Click a CAD circle, then Add probe-pad anchor to pair it with the image.")
+            self.selection_help.setText("Click a CAD probe pad, then Pair a probe pad and its image center.")
         self.statusBar().showMessage(self.selection_help.text())
         self.canvas.update()
 
@@ -724,7 +838,7 @@ class HoleSelector(QMainWindow):
         self.canvas.update()
         feature = self.board.circle_features[feature_index]
         next_step = ("Click its matching center in the camera image." if self.add_extra_button.isChecked()
-                     else "Click Add probe-pad anchor, then its matching center in the camera image.")
+                     else "Click Pair a probe pad, then its matching center in the camera image.")
         self.selection_help.setText(f"C{feature_index + 1}: {feature.handle} ({feature.layer}) selected. {next_step}")
         self.statusBar().showMessage(self.selection_help.text())
 
@@ -753,13 +867,14 @@ class HoleSelector(QMainWindow):
         self.update_extra_anchor_list()
         self.invalidate_registration()
         self.selection_help.setText(
-            "Anchor paired. Select another CAD circle, or click Register CAD to image to apply the pairs."
+            "Probe pad paired. Pair another CAD pad, then register using only these probe pairs."
         )
         self.statusBar().showMessage(self.selection_help.text())
 
     def update_extra_anchor_list(self):
         self.extra_anchor_list.clear()
         if self.board is None:
+            self.save_button.setEnabled(False)
             return
         for index, anchor in enumerate(self.extra_anchors):
             feature = self.board.circle_features[anchor["feature_index"]]
@@ -771,6 +886,9 @@ class HoleSelector(QMainWindow):
                 f"P{index + 1} C{anchor['feature_index'] + 1} {feature.handle} {feature.layer} -> "
                 f"{position} [{source}]{residual}"
             )
+        self.save_button.setEnabled(
+            len(self.extra_anchors) >= 2 or len(self.canvas.assignments) == 4
+        )
 
     def remove_extra_anchor(self):
         index = self.extra_anchor_list.currentRow()
@@ -799,7 +917,9 @@ class HoleSelector(QMainWindow):
             item = QListWidgetItem(text)
             item.setForeground(QColor(SLOT_COLORS[slot]))
             self.assignment_list.addItem(item)
-        self.save_button.setEnabled(len(self.canvas.assignments) == 4)
+        self.save_button.setEnabled(
+            len(self.canvas.assignments) == 4 or len(self.extra_anchors) >= 2
+        )
         self.invalidate_registration()
         self.statusBar().showMessage(
             f"Loaded {self.cad_path.name} | {len(self.canvas.assignments)}/4 anchors"
@@ -822,30 +942,32 @@ class HoleSelector(QMainWindow):
         self.update_assignments()
 
     def save_dialog(self):
-        if self.board is None or len(self.canvas.assignments) != 4:
+        if self.board is None or (len(self.canvas.assignments) != 4 and len(self.extra_anchors) < 2):
             return
-        default = self.cad_path.with_name(self.cad_path.stem + "_anchors.json")
+        default = default_template_path(self.cad_path, "_probe-anchors.json")
         path, _ = QFileDialog.getSaveFileName(self, "Save anchor recipe", str(default), "JSON files (*.json)")
         if path:
             self.save_anchors(path)
 
     def save_anchors(self, path):
-        if self.board is None or len(self.canvas.assignments) != 4:
+        if self.board is None or (len(self.canvas.assignments) != 4 and len(self.extra_anchors) < 2):
             return
         anchors = []
-        for slot, name in enumerate(SLOT_NAMES):
-            index = self.canvas.assignments[slot]
-            local = self.board.holes[index]
-            cad = self.board.origin + local
-            anchors.append({
-                "name": name,
-                "dxf_handle": self.board.hole_handles[index],
-                "center_cad_mm": [float(v) for v in cad],
-                "center_board_mm": [float(v) for v in local],
-                "radius_mm": float(self.board.radii[index]),
-            })
+        if len(self.canvas.assignments) == 4:
+            for slot, name in enumerate(SLOT_NAMES):
+                index = self.canvas.assignments[slot]
+                local = self.board.holes[index]
+                cad = self.board.origin + local
+                anchors.append({
+                    "name": name,
+                    "dxf_handle": self.board.hole_handles[index],
+                    "center_cad_mm": [float(v) for v in cad],
+                    "center_board_mm": [float(v) for v in local],
+                    "radius_mm": float(self.board.radii[index]),
+                })
+        schema = "pcbvision.fixture_anchors.v2" if len(anchors) == 4 else "pcbvision.probe_anchors.v1"
         payload = {
-            "schema": "pcbvision.fixture_anchors.v2",
+            "schema": schema,
             "cad_file": str(self.cad_path.resolve()),
             "units": self.board.units,
             "board_origin_cad_mm": [float(v) for v in self.board.origin],
@@ -865,9 +987,9 @@ class HoleSelector(QMainWindow):
         except OSError as exc:
             QMessageBox.critical(self, "Could not save anchors", str(exc))
             return
-        self.statusBar().showMessage(
-            f"Saved A1–A4 and {len(self.extra_anchors)} probe selections to {path}"
-        )
+        description = (f"Saved A1–A4 and {len(self.extra_anchors)} probe selections"
+                       if anchors else f"Saved {len(self.extra_anchors)} probe-pad selections")
+        self.statusBar().showMessage(f"{description} to {path}")
 
     def load_recipe_dialog(self):
         if self.board is None:
@@ -885,7 +1007,9 @@ class HoleSelector(QMainWindow):
         if self.board is None:
             raise ValueError("Open the matching CAD drawing first")
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
-        if payload.get("schema") not in ("pcbvision.fixture_anchors.v1", "pcbvision.fixture_anchors.v2"):
+        schema = payload.get("schema")
+        if schema not in ("pcbvision.fixture_anchors.v1", "pcbvision.fixture_anchors.v2",
+                          "pcbvision.probe_anchors.v1"):
             raise ValueError("Unsupported anchor recipe format")
         if payload.get("units") != self.board.units:
             raise ValueError("Recipe units do not match the open CAD")
@@ -899,8 +1023,11 @@ class HoleSelector(QMainWindow):
                     and abs(float(entry["radius_mm"]) - radius) < 1e-4)
 
         assignments = {}
-        entries = payload["anchors"]
-        if len(entries) != 4:
+        entries = payload.get("anchors", [])
+        if schema == "pcbvision.probe_anchors.v1":
+            if entries:
+                raise ValueError("Probe-only recipe must not include fixture-hole assignments")
+        elif len(entries) != 4:
             raise ValueError("Recipe must contain four fixture assignments")
         for entry in entries:
             slot = SLOT_NAMES.index(entry["name"])
@@ -930,6 +1057,8 @@ class HoleSelector(QMainWindow):
                 "refined": False,
                 "status": "awaiting detection",
             })
+        if schema == "pcbvision.probe_anchors.v1" and len(probes) < 2:
+            raise ValueError("Probe-only recipe must contain at least two matched CAD pads")
         self.canvas.assignments = assignments
         self.extra_anchors[:] = probes
         self.canvas.extra_anchors = self.extra_anchors
@@ -940,7 +1069,9 @@ class HoleSelector(QMainWindow):
         self.update_extra_anchor_list()
         self.canvas.update()
         self.selection_help.setText(
-            f"Loaded A1–A4 and {len(probes)} probe selections. Click Register to detect fresh image centers."
+            (f"Loaded {len(probes)} probe-pad selections. Load the matching SIFT reference or pair image "
+             "centers in this frame, then register." if schema == "pcbvision.probe_anchors.v1" else
+             f"Loaded A1–A4 and {len(probes)} probe selections. Click Register to detect fresh image centers.")
         )
         self.statusBar().showMessage(self.selection_help.text())
 

@@ -17,6 +17,8 @@ def main(argv=None):
     parser.add_argument("--sdk-root", type=Path, help="Unpacked MindVision SDK directory containing lib/x64/libMVSDK.so")
     parser.add_argument("--sdk-library", type=Path, help="Exact MindVision shared library (default: installed libMVSDK.so, same as GTK_demo)")
     parser.add_argument("--device", default="", help="Select the exact camera serial number")
+    parser.add_argument("--profile", default=os.environ.get('PICKPLACE_CAMERA_PROFILE', 'mycat'),
+                        help="Load this named camera profile after opening the device")
     parser.add_argument("--auto-preview", action="store_true", default=os.environ.get('PICKPLACE_CAMERA_AUTO_PREVIEW') == '1',
                         help="Open selected camera and start preview (does not connect any robot)")
     parser.add_argument("--log-stdout", action="store_true", help="Publish status/errors to launcher logs")
@@ -76,7 +78,7 @@ def main(argv=None):
     app.setPalette(palette)
     window = CameraWindow(camera_factory=factory, camera_name=name, preview_only=True,
                           device_serial=args.device, auto_preview=args.auto_preview,
-                          log_stdout=args.log_stdout)
+                          log_stdout=args.log_stdout, startup_profile=args.profile)
     if os.environ.get('WORKBENCH_MANAGED') == '1':
         from launcher.runtime import install_close_handler
         install_close_handler(app)

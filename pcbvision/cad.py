@@ -139,6 +139,23 @@ def _circle_features(entities, origin, size, fixture_holes):
                     circles.append((v[:, :2].mean(axis=0), radius, entity[5][0], entity.get(8, [""])[0]))
 
     for group in arc_groups.values():
+        # PCB exports may duplicate the same arc once per solder-mask/keepout
+        # object (different DXF handles, identical geometry). Counting each
+        # copy makes a rounded corner branch at its endpoints and can turn a
+        # full circle into a >360° sweep. Keep one copy of each directed arc.
+        unique_group = []
+        seen_arcs = set()
+        for arc in group:
+            start = float(arc[50][0]) % 360.0
+            stop = float(arc[51][0]) % 360.0
+            sweep = (stop - start) % 360.0
+            if sweep < 1e-8:
+                sweep = 360.0
+            key = (round(start, 4), round(sweep, 4))
+            if key not in seen_arcs:
+                seen_arcs.add(key)
+                unique_group.append(arc)
+        group[:] = unique_group
         sweeps = []
         for arc in group:
             start, stop = np.radians([float(arc[50][0]), float(arc[51][0])])
@@ -209,6 +226,19 @@ def load_board(path, layer="KEEPOUTLAYER"):
                    for c in open_curves):
             open_curves.append(curve)
     for group in arc_groups.values():
+        unique_group = []
+        seen_arcs = set()
+        for arc in group:
+            start = float(arc[50][0]) % 360.0
+            stop = float(arc[51][0]) % 360.0
+            sweep = (stop - start) % 360.0
+            if sweep < 1e-8:
+                sweep = 360.0
+            key = (round(start, 4), round(sweep, 4))
+            if key not in seen_arcs:
+                seen_arcs.add(key)
+                unique_group.append(arc)
+        group = unique_group
         sweeps = []
         for arc in group:
             start, stop = np.radians([float(arc[50][0]), float(arc[51][0])])

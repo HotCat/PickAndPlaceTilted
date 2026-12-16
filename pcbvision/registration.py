@@ -152,8 +152,12 @@ class SIFTReference:
         if np.min(coverage) < .2:
             raise ValueError("SIFT inliers occupy too small an area of the PCB")
         relative_scale = np.linalg.norm(transform[:, 0])
-        if not .5 <= relative_scale <= 2.:
-            raise ValueError("SIFT scale change exceeds 0.5–2 times the reference")
+        # The camera may be moved substantially while the operator aims the
+        # TCP.  A 5 MP live view in particular can make the same board appear
+        # 2–3 times larger than an older 1280 px reference.  Keep a broad but
+        # finite gate so a background match cannot become an unbounded pose.
+        if not .25 <= relative_scale <= 4.:
+            raise ValueError("SIFT scale change exceeds 0.25–4 times the reference")
         matrix = transform @ np.vstack((self.cad_to_reference, [0., 0., 1.]))
         rms = float(np.sqrt(np.mean(np.sum((project(source[inliers], transform) - target[inliers])**2, axis=1))))
         return matrix, {"sift_matches": len(unique), "sift_inliers": count, "sift_rms_px": rms,
@@ -181,6 +185,10 @@ def circle_candidates(image):
 
 
 def _match(matrix, board, candidates, gate=8.):
+    if len(candidates) == 0:
+        return (np.full(len(board.holes), -1, dtype=np.int32),
+                np.full(len(board.holes), np.inf, dtype=np.float64),
+                np.zeros(len(board.holes), dtype=bool))
     predictions = project(board.holes, matrix)
     distances = np.linalg.norm(predictions[:, None] - candidates[None, :, :2], axis=2)
     nearest = np.argmin(distances, axis=1)
@@ -198,20 +206,41 @@ def _match(matrix, board, candidates, gate=8.):
 def coarse_pose(image, board, reference=None, diagnostics=None):
     """Rank all model-hole pairings against circular and partial-contour evidence."""
     started = time.perf_counter()
-    candidates = circle_candidates(image)
-    contour = ContourEvidence(image, board)
     diagnostics = diagnostics if diagnostics is not None else {}
     diagnostics.clear()
+    try:
+        candidates = circle_candidates(image)
+    except ValueError as exc:
+        # A strong SIFT/CAD contour match can still locate a board when glare
+        # or foreshortening hides every fixture circle.  Preserve the circle
+        # failure in diagnostics and let the reference path decide whether
+        # its independent evidence is sufficient.
+        candidates = np.empty((0, 3), dtype=np.float64)
+        diagnostics["circle_rejection"] = str(exc)
+    contour = ContourEvidence(image, board)
     if reference is not None:
         try:
             matrix, info = reference.estimate(image, board)
             _, _, supported = _match(matrix, board, candidates, gate=10.)
             cost, support, visible = contour.score(matrix)
-            if supported.sum() < 3:
-                raise ValueError("SIFT pose has fewer than three supporting fixture circles")
             diagnostics.update(info, method="SIFT reference + fixture circles", contour_cost_px=cost,
                                contour_support=support, contour_visible=visible,
+                               fixture_support_count=int(supported.sum()),
                                coarse_ms=(time.perf_counter() - started) * 1000)
+            # Fixture circles are normally the strongest identity check.  If
+            # the current view has glare/occlusion, accept SIFT only when its
+            # descriptor consensus is strong and the independent CAD contour
+            # agrees.  This is deliberately conservative and exposes the
+            # missing-circle condition in the diagnostics.
+            if supported.sum() < 3:
+                inliers = int(info.get("sift_inliers", 0))
+                matches = int(info.get("sift_matches", 0))
+                if (inliers < 20 or matches < 12 or inliers / max(matches, 1) < .5
+                        or float(info.get("sift_rms_px", 99.)) > 3.
+                        or support < .25 or visible < .65):
+                    raise ValueError("SIFT pose has fewer than three supporting fixture circles")
+                diagnostics["method"] = "SIFT reference + CAD contour (fixture circles unavailable)"
+                diagnostics["sift_only"] = True
             return matrix, candidates
         except ValueError as exc:
             diagnostics["sift_rejection"] = str(exc)
@@ -259,6 +288,12 @@ def coarse_pose(image, board, reference=None, diagnostics=None):
                 matrix = np.column_stack((matrices[index], translations[index]))
                 shortlist.append((float(geometry_cost[index]), matrix))
     if not shortlist:
+        reason = diagnostics.get("sift_rejection")
+        if reason:
+            raise ValueError(f"No pose has three distinct supporting fixture circles; SIFT template rejected: {reason}")
+        circle_reason = diagnostics.get("circle_rejection")
+        if circle_reason:
+            raise ValueError(f"No fixture-circle pose candidates; {circle_reason}")
         raise ValueError("No pose has three distinct supporting fixture circles")
     shortlist.sort(key=lambda item: item[0])
     unique = []

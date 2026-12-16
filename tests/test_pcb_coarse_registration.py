@@ -118,6 +118,42 @@ class CoarseRegistrationTests(unittest.TestCase):
         np.testing.assert_allclose(project(self.holes, estimated), project(self.holes, expected), atol=1.5)
         self.assertGreaterEqual(info["sift_inliers"], 10)
 
+    def test_sift_reference_accepts_live_view_scale_change_over_two_times(self):
+        base = self.matrix()
+        image = self.render(base, texture=True)
+        reference = SIFTReference.teach(image, self.board, base)
+        transform = cv2.getRotationMatrix2D((640., 512.), 4., 2.7)
+        transform[:, 2] += [1296. - 640., 972. - 512.]
+        moved = cv2.warpAffine(image, transform, (2592, 1944), borderValue=185)
+        estimated, info = reference.estimate(moved, self.board)
+        expected = transform @ np.vstack((base, [0., 0., 1.]))
+        np.testing.assert_allclose(project(self.holes, estimated), project(self.holes, expected), atol=3.)
+        self.assertGreater(np.linalg.norm(estimated[:, 0]), 2 * np.linalg.norm(base[:, 0]))
+        self.assertGreaterEqual(info["sift_inliers"], 10)
+
+    def test_strong_sift_and_contour_can_locate_board_without_fixture_candidates(self):
+        matrix = self.matrix()
+        image = self.render(matrix, texture=True)
+        reference = SIFTReference.teach(image, self.board, matrix)
+        diagnostics = {}
+        with patch("pcbvision.registration.circle_candidates",
+                   side_effect=ValueError("Fewer than three circular candidates")):
+            estimated, candidates = coarse_pose(image, self.board, reference, diagnostics)
+        self.assertEqual(len(candidates), 0)
+        self.assertTrue(diagnostics["sift_only"])
+        self.assertEqual(diagnostics["fixture_support_count"], 0)
+        np.testing.assert_allclose(project(self.holes, estimated), project(self.holes, matrix), atol=1.)
+
+    def test_failed_sift_fallback_reports_template_rejection_reason(self):
+        class InvalidReference:
+            def estimate(self, image, board):
+                raise ValueError("Fewer than 12 distinct SIFT matches")
+
+        with patch("pcbvision.registration.circle_candidates",
+                   side_effect=ValueError("Fewer than three circular candidates")):
+            with self.assertRaisesRegex(ValueError, "SIFT template rejected: Fewer than 12 distinct SIFT matches"):
+                coarse_pose(self.render(self.matrix()), self.board, InvalidReference())
+
     def test_invalid_sift_reference_falls_back_to_contour_matching(self):
         matrix = self.matrix(20)
         reference = SIFTReference.teach(self.render(matrix, texture=True), self.board, matrix)

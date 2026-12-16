@@ -41,7 +41,7 @@ def outline_centroid(outline):
     return np.array([center_x, center_y], dtype=np.float64)
 
 
-def estimate_pcb_pose(frame, board, intrinsics=None):
+def estimate_pcb_pose(frame, board, intrinsics=None, reference=None):
     """Estimate PCB area-center pixel and CAD +X angle in image coordinates.
 
     Rotation is reported in degrees with image Y increasing downward, so a
@@ -59,7 +59,21 @@ def estimate_pcb_pose(frame, board, intrinsics=None):
         image[:, :, :3] if image.shape[2] == 4 else image,
         cv2.COLOR_BGR2GRAY)
     diagnostics = {}
-    matrix, _candidates = coarse_pose(gray, board, diagnostics=diagnostics)
+    matrix, _candidates = coarse_pose(gray, board, reference=reference, diagnostics=diagnostics)
+    return pose_from_matrix(image, board, matrix, diagnostics)
+
+
+def pose_from_matrix(image, board, matrix, diagnostics=None):
+    """Build the usual center/angle result from an already measured CAD pose.
+
+    This lets the probe-pad editor share a manually verified registration with
+    the preview without asking the independent fixture-hole detector to agree.
+    The supplied image and matrix must use the same (native or rectified) pixels.
+    """
+    image = np.asarray(image)
+    matrix = np.asarray(matrix, dtype=np.float64)
+    if matrix.shape != (2, 3) or not np.all(np.isfinite(matrix)):
+        raise ValueError('Expected a finite 2×3 CAD-to-image transform')
     center_mm = outline_centroid(board.outline)
     center_px = project(center_mm.reshape(1, 2), matrix)[0]
     # CAD X is the first matrix column. OpenCV image Y points down, making this
@@ -72,7 +86,7 @@ def estimate_pcb_pose(frame, board, intrinsics=None):
         'center_px': center_px,
         'angle_deg': angle_deg,
         'scale_px_per_mm': float(np.linalg.norm(matrix[:, 0])),
-        'diagnostics': diagnostics,
+        'diagnostics': dict(diagnostics or {}),
     }
 
 

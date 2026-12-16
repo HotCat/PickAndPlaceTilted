@@ -213,7 +213,7 @@ class CameraWindowTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'image_size'):
                 self.window._set_pcb_intrinsics(mismatch_path)
 
-            def estimate(frame, board, intrinsics):
+            def estimate(frame, board, intrinsics, reference=None):
                 self.assertEqual(frame.shape, (1200, 1600, 3))
                 return {'image': frame, 'matrix': np.array([[1., 0., 0.], [0., -1., 0.]]),
                         'center_mm': np.array([10., 5.]), 'center_px': np.array([800., 600.]),
@@ -227,6 +227,66 @@ class CameraWindowTests(unittest.TestCase):
                 self.wait_until(lambda: self.window._pcb_pose_job is None and 'CAD area center' in self.window.pcb_result.text())
             self.assertIn('800.0, 600.0 px', self.window.pcb_result.text())
             self.assertIsNotNone(self.window._pcb_overlay_frame)
+
+    def test_pcb_cad_and_intrinsics_buttons_open_qt_file_dialogs(self):
+        from unittest.mock import patch as mock_patch
+        from PySide6.QtWidgets import QFileDialog
+
+        with mock_patch('pcbvision.camera_window.QFileDialog.getOpenFileName',
+                        return_value=('', '')) as chooser:
+            self.window.pcb_cad_button.click()
+            chooser.assert_called_once()
+            self.assertTrue(chooser.call_args.kwargs['options'] & QFileDialog.DontUseNativeDialog)
+
+        self.open_camera()
+        with mock_patch('pcbvision.camera_window.QFileDialog.getOpenFileName',
+                        return_value=('', '')) as chooser:
+            self.window.pcb_intrinsics_button.click()
+            chooser.assert_called_once()
+            self.assertTrue(chooser.call_args.kwargs['options'] & QFileDialog.DontUseNativeDialog)
+
+        self.window._pcb_board = object()
+        self.window._update_controls()
+        with mock_patch('pcbvision.camera_window.QFileDialog.getOpenFileName',
+                        return_value=('', '')) as chooser:
+            self.window.pcb_sift_button.click()
+            chooser.assert_called_once()
+            self.assertTrue(chooser.call_args.kwargs['options'] & QFileDialog.DontUseNativeDialog)
+
+    def test_pcb_anchor_editor_is_prominent_and_layer_selector_is_advanced(self):
+        self.assertTrue(self.window.pcb_advanced_group.isHidden())
+        self.window.pcb_advanced_toggle.click()
+        self.assertFalse(self.window.pcb_advanced_group.isHidden())
+        self.window.pcb_advanced_toggle.click()
+        self.window._pcb_dxf_path = '/tmp/test-board.dxf'
+
+        class Editor:
+            def __init__(self, *args, **kwargs):
+                self.args = args
+                self.kwargs = kwargs
+                self.sift_reference = None
+                self.save_reference_button = type('Button', (), {'setEnabled': lambda *_: None})()
+                self.reference_label = type('Label', (), {'setText': lambda *_: None})()
+                self.snapshot_ready = None
+                self.probe_pose_ready = type('Signal', (), {'connect': lambda *_: None})()
+                self.sift_reference_ready = type('Signal', (), {'connect': lambda *_: None})()
+                self.destroyed = type('Signal', (), {'connect': lambda *_: None})()
+            def setWindowTitle(self, *_): pass
+            def load_camera_frame(self, *_): pass
+            def show(self): pass
+            def raise_(self): pass
+            def activateWindow(self): pass
+            def close(self): pass
+
+        from unittest.mock import patch as mock_patch
+        with mock_patch('tools.select_pcb_holes.HoleSelector', return_value=Editor()) as factory:
+            self.window._open_anchor_editor()
+        factory.assert_called_once()
+        self.assertEqual(factory.call_args.args, ('/tmp/test-board.dxf',))
+        self.assertTrue(callable(factory.call_args.kwargs['snapshot_callback']))
+        self.assertEqual(factory.call_args.kwargs['initial_layer'], self.window.pcb_layer_combo.currentText() or 'KEEPOUTLAYER')
+        self.assertIn('at least two CAD probe-pad centers', self.window.pcb_anchor_info.text())
+        self.window._clear_anchor_editor(self.window._anchor_editor_image)
 
     def test_live_sliders_coalesce_edits_without_stopping_preview_or_resetting_drag(self):
         self.open_camera()
@@ -313,7 +373,8 @@ class CameraWindowTests(unittest.TestCase):
         root = HoleSelector()
         board = BoardModel(np.zeros(2), [], np.array([[1., 15.], [33., 15.], [1., 2.], [33., 2.]]),
                            np.full(4, .6), ["a", "b", "c", "d"], np.array([34., 21.]), "mm",
-                           [CircleFeature(np.array([8., 8.]), .4, "probe", "TOPSOLDER")])
+                           [CircleFeature(np.array([8., 8.]), .4, "probe", "TOPSOLDER"),
+                            CircleFeature(np.array([20., 8.]), .4, "probe2", "TOPSOLDER")])
         with patch("tools.select_pcb_holes.load_board", return_value=board):
             root.load_path("board.dxf")
         root.canvas.assignments = {i: i for i in range(4)}
@@ -321,6 +382,9 @@ class CameraWindowTests(unittest.TestCase):
         root.extra_anchors.append({"feature_index": 0, "cad_center": np.array([8., 8.]),
                                    "clicked_image_px": np.array([200., 200.]),
                                    "image_center_px": np.array([200., 200.]), "refined": False})
+        root.extra_anchors.append({"feature_index": 1, "cad_center": np.array([20., 8.]),
+                                   "clicked_image_px": np.array([400., 200.]),
+                                   "image_center_px": np.array([400., 200.]), "refined": False})
         self.window.snapshot_ready.connect(root.load_camera_frame)
         self.open_camera()
         with patch("tools.select_pcb_holes.detect_anchor_centers") as detector:
@@ -329,11 +393,11 @@ class CameraWindowTests(unittest.TestCase):
             detector.assert_not_called()
         self.assertEqual(root.gray_image.shape, (1200, 1600))
         np.testing.assert_array_equal(root.source_bgr_image[0, 0], [20, 60, 100])
-        self.assertEqual(len(root.extra_anchors), 1)
-        self.assertIsNone(root.extra_anchors[0]["clicked_image_px"])
+        self.assertEqual(len(root.extra_anchors), 2)
+        self.assertTrue(all(anchor["clicked_image_px"] is None for anchor in root.extra_anchors))
         self.assertIsNone(root.image_path)
         self.assertIn("Hikvision snapshot", root.image_source)
-        self.assertTrue(root.register_button.isEnabled())
+        self.assertFalse(root.register_button.isEnabled())
         self.assertNotIn("ms", root.runtime_label.text())
         root.close()
 

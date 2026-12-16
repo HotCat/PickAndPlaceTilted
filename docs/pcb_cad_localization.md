@@ -141,13 +141,37 @@ To add image texture as orientation evidence:
 
 SIFT compares photographs of the same PCB, rather than matching a sparse CAD
 line drawing directly to a photograph. The taught pose must be correct; teaching
-an incorrect overlay preserves that offset. The final fixture/probe fit still
-uses measured centers, so SIFT improves initialization and identity selection
-without itself establishing fine positioning accuracy. Three strong fixture
-circle detections are still required. Distortion, tilt/perspective, changed
-glare, mirrored camera settings, and out-of-plane movement remain limitations of
-the current similarity model. No lens-undistortion calibration is applied by
-this selector yet.
+an incorrect overlay preserves that offset. The final fixture/probe fit uses
+measured centers when the fixture circles are visible. In the camera preview,
+SIFT may also locate a board when glare hides those circles, but only if its
+RANSAC consensus is strong and the independent CAD contour agrees. Such results
+are explicitly labeled as SIFT/contour-only. The reference supports apparent
+scale changes from 0.25× to 4×, which permits a close 5 MP aiming view compared
+with older smaller snapshots. A template is tied to its selected CAD outline
+and should be retaught after changing the board, camera focus, lens, or lighting
+substantially. Severe perspective, changed glare, mirrored camera settings, and
+out-of-plane movement remain limitations of the current similarity model. The
+preview applies the selected matching intrinsic calibration before matching.
+
+### Camera preview workflow
+
+The camera preview keeps the normal operator path focused on the board file
+and named H98 fixture-hole slots. The raw DXF layer list is collapsed under
+**Advanced CAD source** because layer names such as `TOPSOLDER` and
+`KEEPOUTLAYER` are drawing implementation details, not fixture-hole choices.
+Use **Assign fixture holes / probe anchors…** to open the detailed selector:
+assign A1–A4 by clicking the corresponding CAD holes, then use **Additional
+matched anchors** to pair probe pads. In that selector, **Capture current camera
+frame** acquires a fresh native image from the already-open preview camera; it
+does not open a second camera connection. Registration remains explicit in the
+selector, where the hole and probe matches can be reviewed on the CAD/image
+overlay.
+
+The preview's one-click **Estimate PCB pose from snapshot** uses its saved CAD,
+matched intrinsics, and optional SIFT template. When fixture circles cannot be
+detected, a strong SIFT consensus plus CAD-contour agreement can still yield a
+pose. If that fails, the error includes the SIFT rejection reason so the
+operator can distinguish a template mismatch from weak image evidence.
 
 Reproduce the saved-image and transformed-image checks:
 

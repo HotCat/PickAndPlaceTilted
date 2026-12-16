@@ -35,7 +35,7 @@ class PcbPoseEstimationTests(unittest.TestCase):
         linear = 8. * np.array([[np.cos(angle), np.sin(angle)],
                                 [np.sin(angle), -np.cos(angle)]])
         matrix = np.column_stack((linear, [100., 180.]))
-        def fit_pose(gray, board, diagnostics):
+        def fit_pose(gray, board, reference=None, diagnostics=None):
             diagnostics['method'] = 'test'
             return matrix, np.empty((0, 3))
         with patch('pcbvision.pose_estimation.coarse_pose',

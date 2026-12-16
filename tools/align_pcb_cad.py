@@ -18,8 +18,11 @@ def fit_similarity(model_points, image_points):
     """Fit image = scale * rotation/reflection(CAD) + translation robustly."""
     model_points = np.asarray(model_points, np.float64)
     image_points = np.asarray(image_points, np.float64)
-    if len(model_points) < 3:
-        raise ValueError("At least three CAD/image anchor pairs are required")
+    if len(model_points) < 2:
+        raise ValueError("At least two CAD/image anchor pairs are required")
+    if (np.max(np.linalg.norm(model_points[:, None] - model_points[None, :], axis=2)) < 1e-6
+            or np.max(np.linalg.norm(image_points[:, None] - image_points[None, :], axis=2)) < 1e-3):
+        raise ValueError("Anchor pairs must contain at least two distinct CAD and image points")
     # x'=a*x+b*y+tx, y'=b*x-a*y+ty; solve by IRLS to reduce the
     # influence of one poorly localized hole without adding a SciPy dependency.
     rows, values = [], []

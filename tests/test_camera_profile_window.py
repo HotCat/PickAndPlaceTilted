@@ -179,6 +179,25 @@ def test_load_cancels_pending_drag_and_rejects_bad_profile_without_sdk_write(pro
     assert window.profile_load_button.isEnabled()
 
 
+def test_startup_profile_is_applied_before_live_preview(profile_window):
+    window, camera = profile_window
+    camera.values['gamma']['value'] = 70
+    camera.values['contrast']['value'] = 150
+    save(window, 'mycat')
+    camera.values['gamma']['value'] = 100
+    camera.values['contrast']['value'] = 100
+
+    window.startup_profile = 'mycat'
+    window._startup_stage = 'open'
+    window._command_done()
+    wait_for(lambda: window._is_live and not window._busy)
+
+    assert camera.values['gamma']['value'] == 70
+    assert camera.values['contrast']['value'] == 150
+    assert camera.applied[-1]['gamma'] == 70
+    assert camera.applied[-1]['contrast'] == 150
+
+
 def test_failed_sdk_apply_resumes_live_and_does_not_claim_profile_loaded(profile_window):
     window, camera = profile_window
     save(window, 'A')
