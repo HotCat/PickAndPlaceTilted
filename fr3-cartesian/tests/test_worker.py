@@ -599,3 +599,13 @@ def test_stop_attempts_both_commands_even_if_jog_stop_fails(monkeypatch):
     with pytest.raises(RuntimeError, match='jog failed'):
         stop_robot('192.168.58.2')
     assert calls == ['jog', 'motion']
+
+
+def test_linear_motion_publishes_measured_feedback_for_camera_bridge():
+    session, plane, state, calls = fake_plane_move()
+    emitted = []
+    session.event_sink = emitted.append
+    result = session.move(asdict(plane), [4, 3, 2], [180, 0, 0], [[-100, 100]]*3, 3)
+    assert emitted and emitted[-1]['event'] == 'move_state'
+    assert emitted[-1]['result']['tcp'] == result['tcp']
+    assert emitted[-1]['result']['stopped'] is True

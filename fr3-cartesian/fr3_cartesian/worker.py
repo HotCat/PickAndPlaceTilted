@@ -618,6 +618,7 @@ class Session:
             check(result, "MoveL")
             deadline = time.monotonic()+15
             cancelled = False
+            next_camera_feedback = 0.
             while time.monotonic() < deadline:
                 if jog_token is not None and not cancelled and self.move_cancelled(jog_token):
                     # Normal arrow release uses StopMotion and retains this
@@ -627,6 +628,13 @@ class Session:
                     cancelled = True
                     deadline = min(deadline, time.monotonic()+1.5)
                 feedback = self.read()
+                if self.event_sink is not None and time.monotonic() >= next_camera_feedback:
+                    # A MoveL can take seconds; waiting for its final reply
+                    # would leave the camera bridge with stale pre-move TCP
+                    # data. Publish measured progress while retaining the
+                    # single-flight command and controller fault checks.
+                    self.event_sink(dict(event='move_state', result=feedback))
+                    next_camera_feedback = time.monotonic()+.1
                 if not feedback['safe'] or any(feedback['errors']) or not feedback['enabled']:
                     raise OperatorError('Controller stopped or faulted during motion')
                 if feedback['stopped']:

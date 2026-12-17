@@ -125,6 +125,7 @@ class FiducialView(QWidget):
 class PlanarMappingWindow(QDialog):
     """Collect calibration views, fit affine map and verify with a bounded move."""
     profile_saved = Signal(str)
+    profile_loaded = Signal(str)
 
     def __init__(self, camera_window, parent=None, *, link=None,
                  profile_directory=None, profile_path=None):
@@ -151,6 +152,7 @@ class PlanarMappingWindow(QDialog):
         self.board_rows = QSpinBox(); self.board_rows.setRange(3, 40); self.board_rows.setValue(8)
         self.square_mm = QDoubleSpinBox(); self.square_mm.setRange(.1, 100); self.square_mm.setDecimals(3); self.square_mm.setValue(1.5); self.square_mm.setSuffix(' mm')
         self.profile_name = QLineEdit('workpiece-camera')
+        self.profile_name.setToolTip('Shared camera/robot calibration; applies across product profiles / 相机与机器人共用标定，适用于各产品配置')
         self.intrinsics_button = QPushButton('Select matching intrinsics… / 选择相机内参…')
         self.intrinsics_button.clicked.connect(self.choose_intrinsics)
         self.intrinsics_label = QLabel('Intrinsics required: choose the fitted profile matching this camera and resolution.')
@@ -170,7 +172,9 @@ class PlanarMappingWindow(QDialog):
         self.delete.clicked.connect(self.delete_view)
         self.fit_button.clicked.connect(self.fit_mapping)
         self.save_button.clicked.connect(self.save_profile)
-        self.load_button.clicked.connect(self.load_profile)
+        # clicked emits a bool. Keep it out of load_profile(path), otherwise
+        # the optional path receives False and the file picker is skipped.
+        self.load_button.clicked.connect(lambda: self.load_profile())
         self.view = FiducialView()
         self.view.pixel_clicked.connect(self.select_pixel)
         self.views = QListWidget()
@@ -249,7 +253,9 @@ class PlanarMappingWindow(QDialog):
             self._update_z_controls(state)
         except Exception as exc:
             self.latest_robot_state = None
-            self.state_label.setText(f'FR3 Studio link unavailable: {exc}')
+            self.state_label.setText(
+                f'FR3 Studio link unavailable: {exc}\n'
+                'Saved profiles can still be loaded and fitted offline; robot capture and moves are unavailable.')
             self._update_capture_buttons(None)
             self._update_z_controls(None)
             can_calculate = bool(self.intrinsics and self.fit and self.target)
@@ -750,7 +756,9 @@ class PlanarMappingWindow(QDialog):
                     'fit': asdict(self.fit), 'calibration': asdict(self.calibration), 'samples': samples}
             temporary = path.with_suffix('.tmp'); temporary.write_text(json.dumps(data, indent=2)); temporary.replace(path)
             self.profile_path = path
-            self.status.setText(f'Saved calibration profile: {path}')
+            from .shared_calibration import select_calibration
+            select_calibration(path, self._camera_identity())
+            self.status.setText(f'Shared planar calibration saved / 已保存全局平面标定: {path}')
             self.profile_saved.emit(str(path))
         except Exception as exc: QMessageBox.warning(self, 'Save failed', str(exc))
 
@@ -798,6 +806,12 @@ class PlanarMappingWindow(QDialog):
                 calibration_z_mm=calibration_data['calibration_z_mm'],
                 yaw_samples_deg=calibration_data['yaw_samples_deg'])
             self.fit_mapping()
+            if self.fit is None or self.calibration is None:
+                raise ValueError(self.fit_label.text())
+            from .shared_calibration import select_calibration
+            select_calibration(path, self._camera_identity())
+            self.status.setText(f'Shared planar calibration selected for all products / 已选择所有产品共用的平面标定: {path}')
+            self.profile_loaded.emit(str(path))
         except Exception as exc: QMessageBox.warning(self, 'Load failed', str(exc))
 
     def closeEvent(self, event):

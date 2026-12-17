@@ -23,6 +23,19 @@ class RobotStudioLink:
             raise RuntimeError('Invalid FR3 Studio local-link descriptor')
         return data
 
+    def stop(self):
+        """Request Studio's software stop; acceptance is not physical stop confirmation."""
+        descriptor = self.descriptor()
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{int(descriptor['port'])}/v1/stop",
+            data=json.dumps({'token': descriptor['token']}).encode(),
+            headers={'Content-Type': 'application/json'}, method='POST')
+        with urllib.request.urlopen(request, timeout=4.) as response:
+            result = json.loads(response.read(65536))
+        if not result.get('accepted'):
+            raise RuntimeError(result.get('error', 'Stop request rejected'))
+        return result
+
     def state(self):
         descriptor = self.descriptor()
         request = urllib.request.Request(
@@ -38,12 +51,15 @@ class RobotStudioLink:
         return state
 
     def move_relative(self, state, dx_mm, dy_mm, dz_mm=0., *, expected_z_mm=None,
-                      z_tolerance_mm=.5, yaw_delta_deg=0.):
+                      z_tolerance_mm=.5, yaw_delta_deg=0., require_capture_pose=False):
         descriptor = self.descriptor()
+        if state.get('token') is not None and descriptor['token'] != state['token']:
+            raise RuntimeError('FR3 Studio session changed before sending correction')
         request_data = json.dumps(dict(token=descriptor['token'],
             plane_signature=state['plane_signature'], dx_mm=float(dx_mm), dy_mm=float(dy_mm),
             dz_mm=float(dz_mm), expected_z_mm=(None if expected_z_mm is None else float(expected_z_mm)),
-            z_tolerance_mm=float(z_tolerance_mm), yaw_delta_deg=float(yaw_delta_deg))).encode()
+            z_tolerance_mm=float(z_tolerance_mm), yaw_delta_deg=float(yaw_delta_deg),
+            expected_tcp=(state['tcp'] if require_capture_pose else None))).encode()
         request = urllib.request.Request(
             f"http://127.0.0.1:{int(descriptor['port'])}/v1/relative-move",
             data=request_data, headers={'Content-Type': 'application/json'}, method='POST')

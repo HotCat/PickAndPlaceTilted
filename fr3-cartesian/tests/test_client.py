@@ -300,3 +300,15 @@ def test_plane_release_timeout_discards_owner_before_independent_stop(monkeypatc
     client.failed.connect(lambda message: events.append(message.source))
     client.watchdog()
     assert events == ['shutdown', 'stop', 'Plane jog stop timed out. Motion disabled; reconnect required.']
+
+
+def test_move_progress_keeps_command_pending_and_publishes_fresh_tcp():
+    app, client = bridge()
+    events = []
+    client.completed.connect(lambda method, state: events.append((method, state)))
+    assert client.call('move', {})
+    pending = client.pending
+    client.process.output = (json.dumps(dict(event='move_state', result={'tcp': [1, 2, 3, 0, 0, 0]}))+'\n').encode()
+    client.receive()
+    assert client.pending == pending and client.busy
+    assert events == [('move_state', {'tcp': [1, 2, 3, 0, 0, 0]})]

@@ -31,3 +31,33 @@ def test_state_is_loopback_and_descriptor_is_removed(monkeypatch, tmp_path):
         descriptor_path = server.descriptor
         server.close()
     assert not descriptor_path.exists()
+
+
+def test_capture_pose_and_stop_requests_reach_the_authenticated_bridge(monkeypatch, tmp_path):
+    from PySide6.QtCore import Qt
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path))
+    server = RobotLinkServer()
+    received = []
+    def handle(request, future):
+        received.append(request)
+        future.set_result({'accepted': True})
+    server.move_requested.connect(handle, Qt.DirectConnection)
+    try:
+        server.publish({'plane_signature': 'plane', 'tcp': [1., 2., 3., 0., 0., 0.]})
+        link = RobotStudioLink()
+        state = link.state()
+        assert link.move_relative(state, 1., 2., expected_z_mm=3., require_capture_pose=True)['accepted']
+        assert received[-1]['expected_tcp'] == state['tcp']
+        assert link.stop()['accepted']
+        assert received[-1]['action'] == 'stop'
+        wrong = Request(f"http://127.0.0.1:{server.port}/v1/stop",
+                        data=json.dumps({'token': 'wrong'}).encode(), method='POST')
+        try:
+            urlopen(wrong, timeout=1.)
+        except Exception as exc:
+            assert getattr(exc, 'code', None) == 403
+        else:
+            raise AssertionError('Stop endpoint accepted an unauthenticated request')
+        assert len(received) == 2
+    finally:
+        server.close()

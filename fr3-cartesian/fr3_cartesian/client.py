@@ -160,6 +160,9 @@ class RobotClient(QObject):
                     elif response['event'] == 'servo_error':
                         self.stream_token = None
                         self.failed.emit(Message.from_payload(response['error']))
+                    elif response['event'] == 'move_state':
+                        if self.pending and self.pending[1] == 'move':
+                            self.completed.emit('move_state', response['result'])
                     elif response['event'] in ('servo_state', 'servo_end'):
                         self.stream_state_at = time.monotonic()
                         if response['event'] == 'servo_end':

@@ -1203,3 +1203,49 @@ def test_waypoint_capture_rejects_unsafe_or_nonbase_feedback(tmp_path, state_cha
         window.connected = False
         window.close()
         app.processEvents()
+
+
+def test_camera_bridge_uses_tilted_plane_normal_and_rejects_stale_capture(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from fr3_cartesian.geometry import rotation, rpy, rotate_about_axis
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'backtracking.ini'), QSettings.IniFormat), backend='simulator')
+    plane = Plane.teach('tilt', [[0, 0, 0], [100, 0, 0], [0, 80, 60]])
+    pose = [*plane.to_base([20., 20., 30.]), *rpy(np.asarray(plane.basis))]
+    snapshot = dict(motion_ready=True, plane_signature='tilt', plane_xyz=[20., 20., 30.],
+                    tcp=pose, tcp_rpy=pose[3:])
+    sent = []
+    monkeypatch.setattr(window, 'robot_link_snapshot', lambda: snapshot)
+    monkeypatch.setattr(window, 'current_plane', lambda: plane)
+    monkeypatch.setattr(window, 'send_move', lambda *a, **kw: sent.append((a, kw)) or True)
+    window.base_rotation_limit.setValue(10.)
+    try:
+        request = dict(plane_signature='tilt', expected_tcp=pose,
+                       yaw_delta_deg=5., expected_z_mm=30.)
+        accepted = Future(); window.camera_link_move_requested(request, accepted)
+        assert accepted.result()['accepted']
+        expected = rotate_about_axis(pose[3:], np.asarray(plane.basis)[:, 2], 5.)
+        np.testing.assert_allclose(rotation(sent[0][1]['orientation']), rotation(expected), atol=1e-9)
+        stale = dict(request, expected_tcp=[pose[0]+1., *pose[1:]])
+        rejected = Future(); window.camera_link_move_requested(stale, rejected)
+        assert not rejected.result()['accepted']
+        assert 'moved since camera capture' in rejected.result()['error']
+        assert len(sent) == 1
+    finally:
+        window.connected = False; window.close(); app.processEvents()
+
+
+def test_camera_stop_works_when_robot_is_not_motion_ready(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'backtracking-stop.ini'), QSettings.IniFormat), backend='simulator')
+    stopped = []
+    monkeypatch.setattr(window, 'stop', lambda **kwargs: stopped.append(kwargs))
+    monkeypatch.setattr(window, 'robot_link_snapshot', lambda: {'motion_ready': False})
+    try:
+        future = Future()
+        window.camera_link_move_requested({'action': 'stop'}, future)
+        assert future.result()['accepted']
+        assert len(stopped) == 1
+    finally:
+        window.close(); app.processEvents()

@@ -8,6 +8,8 @@ import math
 import sys
 import time
 
+import numpy as np
+
 from PySide6.QtCore import Qt, QTimer, QEvent, QSettings, QSignalBlocker, QTranslator, QLibraryInfo, Slot
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -1231,7 +1233,7 @@ class MainWindow(QMainWindow):
             self.axes_verified.setChecked(False)
             self.disarm()
         self.refresh()
-        if method not in ('read', 'servo_state'):
+        if method not in ('read', 'servo_state', 'move_state'):
             self.schedule_autosave()
 
     def backend_name(self):
@@ -1261,6 +1263,10 @@ class MainWindow(QMainWindow):
             motion_ready=bool(controller_ready and self.arm.isChecked() and self.axes_verified.isChecked()
                               and camera_focus_authorized),
             real_robot=real, fresh=fresh, safe=safe,
+            feedback_time=float(self.state_time) if fresh else None,
+            tool_signature=(hashlib.sha256(json.dumps(
+                dict(slot=self.slot.value(), tool=self.tool_result['tool']),
+                sort_keys=True).encode()).hexdigest() if self.tool_applied and self.tool_result else None),
             tcp=list(state['tcp']) if fresh else None, plane_xyz=plane_xyz,
             tcp_rpy=list(state['tcp'][3:]) if fresh else None,
             plane=plane_data, plane_signature=signature,
@@ -1279,11 +1285,25 @@ class MainWindow(QMainWindow):
     def camera_link_move_requested(self, request, future):
         """Validate a camera-derived relative plane move on the Qt/robot owner thread."""
         try:
+            if request.get('action') == 'stop':
+                # The authenticated camera workflow can always request stop,
+                # including while motion_ready is false because a move runs.
+                self.stop(reason='Camera backtracking cancelled or failed during motion')
+                future.set_result(dict(accepted=True, message='Stop requested; motion disabled'))
+                return
             snapshot = self.robot_link_snapshot()
             if not snapshot['motion_ready']:
                 raise ValueError('FR3 Studio is not motion-ready: connect the real robot, verify TCP/base workpiece, align and verify the selected plane, then enable Cartesian motion')
             if request.get('plane_signature') != snapshot['plane_signature']:
                 raise ValueError('Selected workpiece plane changed since camera calibration; recalibrate or select the matching plane')
+            if request.get('expected_tcp') is not None:
+                expected = np.asarray(request['expected_tcp'], dtype=float)
+                if expected.shape != (6,) or not np.isfinite(expected).all():
+                    raise ValueError('Invalid capture TCP pose')
+                measured = np.asarray(snapshot['tcp'], dtype=float)
+                if (np.linalg.norm(measured[:3]-expected[:3]) > .05 or
+                        np.max(np.abs((measured[3:]-expected[3:]+180.) % 360.-180.)) > .1):
+                    raise ValueError('TCP moved since camera capture; acquire a new image')
             if 'target_plane_xyz' in request:
                 target_plane = [float(value) for value in request['target_plane_xyz']]
                 if len(target_plane) != 3 or not all(map(math.isfinite, target_plane)):
@@ -1325,7 +1345,9 @@ class MainWindow(QMainWindow):
             if abs(yaw_delta) > yaw_limit:
                 raise ValueError(f'Camera yaw correction must stay within the configured ±{yaw_limit:.1f}° rotation limit')
             if abs(yaw_delta) > 1e-4:
-                orientation = rotate_about_axis(snapshot['tcp_rpy'], plane.basis[2], yaw_delta)
+                # Plane stores its axes in columns; row 2 only coincides with
+                # the normal for an untilted plane.
+                orientation = rotate_about_axis(snapshot['tcp_rpy'], np.asarray(plane.basis)[:, 2], yaw_delta)
                 move_target = current if self.motion_frame.currentIndex() == 0 else plane.to_base(current)
                 if not self.send_move(move_target, jog=False, orientation=orientation, rotation_step=abs(yaw_delta)):
                     raise ValueError('FR3 Studio did not accept the bounded yaw correction')

@@ -86,3 +86,24 @@ def test_production_profile_rejects_missing_assets_and_wrong_camera(tmp_path):
     del missing_sift['assets']['sift']
     with pytest.raises(ValueError, match='SIFT'):
         store.validate(missing_sift)
+
+
+def test_backtracking_template_survives_profile_save_and_save_as(tmp_path):
+    from test_backtracking import Scene
+    store = ProductionProfileStore(tmp_path/'bundles')
+    sources = {}
+    for key, suffix in [('cad', '.dxf'), ('intrinsics', '.json'), ('sift', '.npz')]:
+        path = tmp_path/f'{key}{suffix}'; path.write_bytes(b'fixture'); sources[key] = path
+    kwargs = dict(camera_identity={'backend': 'mindvision', 'serial': 'SN'},
+                  parameters=camera_parameters(), image_size=(1600, 1200), board_layer='BOARD',
+                  sources=sources, anchor_recipe=anchor_recipe())
+    store.save('A', **kwargs)
+    scene = Scene()
+    template = dict(scene.template, pickup_xyz=[1., 2., 3.], capture_xyz=[1., 2., 50.],
+                    capture_yaw_deg=17.)
+    store.save_backtracking('A', template)
+    assert store.load('A')['backtracking'] == template
+    store.save('A', **kwargs, overwrite=True)
+    assert store.load('A')['backtracking'] == template
+    store.save('B', **kwargs, backtracking=template)
+    assert store.load('B')['backtracking'] == template

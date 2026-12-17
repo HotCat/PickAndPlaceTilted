@@ -377,6 +377,7 @@ class CameraWindow(QWidget):
         self._planar_profile_path = ''
         self._planar_profile_data = None
         self._active_production_profile = ''
+        self.backtracking_window = None
         self._profile_assets = {}
         self._activate_profile_after_open = False
         self._start_live_after_profile = False
@@ -432,15 +433,16 @@ class CameraWindow(QWidget):
         profile_actions.addWidget(self.production_save_as_button)
         self.production_profile_info = QLabel('Create a production profile to bundle camera and PCB setup / 创建生产配置以打包相机与PCB设置')
         self.production_profile_info.setWordWrap(True)
-        self.planar_profile_button = QPushButton('Add planar calibration… / 添加平面标定…')
-        self.planar_profile_button.clicked.connect(self._choose_planar_profile)
+        self.planar_profile_button = QPushButton('Shared planar calibration… / 全局平面标定…')
+        self.planar_profile_button.clicked.connect(self.open_planar_mapping)
+        self.shared_planar_info = QLabel('Shared planar calibration: not selected / 尚未选择全局平面标定')
+        self.shared_planar_info.setWordWrap(True)
         production_form.addWidget(QLabel('Production profile / 生产配置'))
         production_form.addWidget(self.production_profile_combo)
         production_form.addLayout(profile_actions)
         production_form.addWidget(self.production_profile_info)
         self.pcb_group = QGroupBox('Profile setup / 配置标定')
         pcb_form = QVBoxLayout(self.pcb_group)
-        pcb_form.addWidget(self.planar_profile_button)
         self.pcb_cad_button = QPushButton('Open PCB CAD (DXF)… / 打开 PCB CAD (DXF)…')
         self.pcb_cad_button.clicked.connect(self._choose_pcb_cad)
         self.pcb_cad_info = QLabel('Load a closed PCB outline DXF / 载入闭合的 PCB 外形 DXF')
@@ -489,6 +491,9 @@ class CameraWindow(QWidget):
         self.pcb_evaluate_button.setToolTip('Capture a fresh frame and run the selected profile’s probe-pad/SIFT recipe')
         self.pcb_evaluate_button.clicked.connect(self._request_profile_registration)
         production_form.addWidget(self.pcb_evaluate_button)
+        self.backtracking_button = QPushButton('Vision-guided backtracking… / 视觉回溯定位…')
+        self.backtracking_button.clicked.connect(self.open_backtracking)
+        production_form.addWidget(self.backtracking_button)
         self.pcb_resume_button = QPushButton('Resume live preview / 恢复实时预览')
         self.pcb_resume_button.clicked.connect(self._resume_pcb_preview)
         self.pcb_result = QLabel('Center: — · Rotation: —')
@@ -606,6 +611,8 @@ class CameraWindow(QWidget):
             sidebar.addWidget(button)
         sidebar.addWidget(self.intrinsic_button)
         sidebar.addWidget(self.planar_button)
+        sidebar.addWidget(self.shared_planar_info)
+        self.planar_profile_button.hide()  # retained alias; the global Planar button is above
         sidebar.addWidget(self.production_profile_group)
         self.profile_setup_toggle = QPushButton('Profile setup and camera parameters… / 配置标定与相机参数…')
         self.profile_setup_toggle.setCheckable(True)
@@ -833,13 +840,14 @@ class CameraWindow(QWidget):
     def open_planar_mapping(self):
         if self.planar_window is None:
             from .planar_mapping_window import PlanarMappingWindow
-            profile_directory = (self._production_store().directory(self._active_production_profile)
-                                 if self._active_production_profile else None)
+            self._refresh_shared_planar()
             profile_path = self._planar_profile_path or None
             self.planar_window = PlanarMappingWindow(
-                self, profile_directory=profile_directory, profile_path=profile_path)
+                self, profile_path=profile_path)
             self.planar_window.finished.connect(self._planar_mapping_closed)
             self.planar_window.profile_saved.connect(self._planar_profile_saved)
+            self.planar_window.profile_loaded.connect(self._planar_profile_saved)
+            self._refresh_shared_planar()
         self.planar_window.show()
         self.planar_window.raise_()
         self.planar_window.activateWindow()
@@ -848,14 +856,25 @@ class CameraWindow(QWidget):
         self.planar_window = None
 
     def _planar_profile_saved(self, path):
-        self._planar_profile_path = str(Path(path).resolve())
+        self._refresh_shared_planar()
+        self._message(f'Shared planar calibration selected for all products / 已选择全局平面标定: {path}')
+
+    def _refresh_shared_planar(self):
+        from .shared_calibration import selected_path, read_calibration
         try:
-            import json
-            self._planar_profile_data = json.loads(Path(path).read_text(encoding='utf-8'))
-            self.production_profile_info.setText(
-                f'Planar camera-to-workpiece calibration saved: {Path(path).name}; save the production profile to bundle updates')
+            path = selected_path()
+            if path is None:
+                self.shared_planar_info.setText('Shared planar calibration: use Planar XY calibration → Load profile once / 全局平面标定：进入平面标定加载一次即可')
+                return
+            # Keep the path visible even when its camera mode is incompatible;
+            # backtracking revalidates it and rejects motion, never substitutes.
+            self._planar_profile_path = str(path)
+            self._planar_profile_data = read_calibration(path)
+            z = self._planar_profile_data['calibration']['calibration_z_mm']
+            self.shared_planar_info.setText(f'Shared planar calibration / 全局平面标定: {path.parent.name}\nCapture Z / 拍照 Z: {z:.3f} mm\n{path}')
         except Exception as exc:
-            self._message(f'Planar calibration was saved but could not be reloaded: {exc}')
+            self._planar_profile_data = None
+            self.shared_planar_info.setText(f'Shared planar calibration unavailable / 全局平面标定不可用: {exc}')
 
     def _intrinsics_closed(self):
         self.intrinsic_window = None
@@ -1146,6 +1165,24 @@ class CameraWindow(QWidget):
             self._update_controls()
             self._message(f'Cannot evaluate PCB registration: {exc}')
 
+    def open_backtracking(self):
+        if self.backtracking_window is not None:
+            self.backtracking_window.raise_()
+            return
+        if self._anchor_editor_image or self.planar_window or self.intrinsic_window:
+            self._message('Close the registration/calibration editor before starting backtracking / 请先关闭配准及标定窗口')
+            return
+        from .backtracking_window import BacktrackingWindow
+        self.backtracking_window = BacktrackingWindow(self)
+        self.backtracking_window.finished.connect(self._backtracking_closed)
+        self.backtracking_window.show()
+        self._resume_pcb_preview()
+
+    def _backtracking_closed(self, *_):
+        window = self.backtracking_window
+        self.backtracking_window = None
+        if window is not None: window.deleteLater()
+
     @Slot(object)
     def _pcb_pose_snapshot(self, frame):
         if not self._pcb_pose_pending or self._closing:
@@ -1248,6 +1285,7 @@ class CameraWindow(QWidget):
         if changed:
             self._refresh_profiles()
             self._refresh_production_profiles()
+            self._refresh_shared_planar()
             self._pcb_overlay_frame = None
             if opened:
                 self._restore_pcb_intrinsics()
@@ -1279,6 +1317,8 @@ class CameraWindow(QWidget):
             and self._anchor_editor_image is None
             and not self._pcb_pose_pending and self._pcb_pose_job is None
         ))
+        self.backtracking_button.setEnabled(bool(enabled and self._is_open and self._active_production_profile
+                                                 and not self._pcb_pose_pending and self._pcb_pose_job is None))
         self.pcb_resume_button.setEnabled(
             # Registration capture deliberately pauses acquisition. Keep this
             # recovery action available even while the registration editor is
@@ -1456,8 +1496,11 @@ class CameraWindow(QWidget):
             self._pcb_sift_reference = reference
             self._pcb_sift_path = str(paths['sift'])
             self._pcb_anchor_recipe = recipe
-            self._planar_profile_path = str(paths['planar']) if 'planar' in paths else ''
-            self._planar_profile_data = planar
+            from .shared_calibration import selected_path
+            if selected_path() is None:
+                self._planar_profile_path = str(paths['planar']) if 'planar' in paths else ''
+                self._planar_profile_data = planar
+            self._refresh_shared_planar()
             self._profile_assets = {key: str(path) for key, path in paths.items()}
             self._active_production_profile = name
             self._startup_stage = None
@@ -1466,7 +1509,7 @@ class CameraWindow(QWidget):
             self.production_profile_info.setText(
                 f'{name} loaded · CAD: {paths["cad"].name} · layer: {data["board_layer"]} · '
                 f'intrinsics, camera settings, {len(recipe["probe_anchors"])} probe pads and SIFT ready' +
-                (' · planar calibration ready' if planar is not None else ' · planar calibration not attached')
+                ' · planar calibration is shared across products / 平面标定全局共用'
             )
             self._start_live_after_profile = not self._is_live
             self._update_controls()
@@ -1479,23 +1522,9 @@ class CameraWindow(QWidget):
             self._message(f'Production profile asset error: {exc}')
 
     def _choose_planar_profile(self):
-        initial = self._planar_profile_path or str(Path.home() / '.local/share/pickplace-workbench/camera-calibration')
-        path, _ = QFileDialog.getOpenFileName(
-            self, 'Select planar camera-to-workpiece calibration', initial,
-            'Planar calibration (camera-to-workpiece.json planar-affine.json);;JSON (*.json)',
-            options=QFileDialog.DontUseNativeDialog)
-        if not path:
-            return
-        try:
-            import json
-            data = json.loads(Path(path).read_text(encoding='utf-8'))
-            if data.get('schema') != 3 or data.get('method') != 'opencv-12pose-xy-yaw-undistorted':
-                raise ValueError('Select a fitted 12-pose camera-to-workpiece calibration')
-            self._planar_profile_path = str(Path(path).resolve())
-            self._planar_profile_data = data
-            self.production_profile_info.setText(f'Planar calibration selected: {Path(path).name}; save the production profile to bundle it')
-        except Exception as exc:
-            self._message(f'Planar calibration rejected: {exc}')
+        # Compatibility entry point: selection now happens in the shared
+        # calibration editor, not through a per-product attachment dialog.
+        self.open_planar_mapping()
 
     def _save_production_profile_as(self):
         dialog = QInputDialog(self)
@@ -1527,7 +1556,9 @@ class CameraWindow(QWidget):
             sources = {
                 'cad': self._pcb_dxf_path,
                 'intrinsics': self._pcb_intrinsics.path,
-                'planar': self._planar_profile_path or None,
+                # Preserve an older bundle's asset without copying the shared
+                # station calibration into new product profiles.
+                'planar': self._profile_assets.get('planar'),
                 'sift': self._pcb_sift_path or None,
             }
             with tempfile.TemporaryDirectory(prefix='pcb-production-profile-') as temporary:
@@ -1540,15 +1571,15 @@ class CameraWindow(QWidget):
                 data = self._production_store().save(
                     name, identity, self._capabilities, self._native_frame_size,
                     self.pcb_layer_combo.currentText(), sources, self._pcb_anchor_recipe,
-                    overwrite=overwrite)
+                    overwrite=overwrite,
+                    backtracking=(self._production_store().load(self._active_production_profile).get('backtracking')
+                                  if self._active_production_profile else None))
             self._active_production_profile = data['name']
             self._settings.setValue('production/last_profile', data['name'])
             self._refresh_production_profiles(data['name'])
             self._profile_assets = {key: str(self._production_store().asset_path(data['name'], key))
                                     for key in data['assets']}
             self._pcb_sift_path = self._profile_assets['sift']
-            if 'planar' in self._profile_assets:
-                self._planar_profile_path = self._profile_assets['planar']
             self.production_profile_info.setText(f'{data["name"]} saved with camera settings and {len(data["assets"])} bundled assets')
             self._message(f'Production profile saved: {data["name"]}')
         except Exception as exc:
@@ -1764,9 +1795,11 @@ class CameraWindow(QWidget):
     def _show_preview(self, frame):
         if self._closing:
             return
+        if self.backtracking_window is not None:
+            frame = self.backtracking_window.render_preview(frame)
         # Keep the CAD overlay visible until the operator explicitly resumes
         # live video; otherwise the next 18 Hz camera frame would hide results.
-        if self._pcb_overlay_frame is not None:
+        if self._pcb_overlay_frame is not None and self.backtracking_window is None:
             return
         if frame.ndim == 2:
             frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
@@ -1811,6 +1844,12 @@ class CameraWindow(QWidget):
         self.close()
 
     def closeEvent(self, event):
+        if self.backtracking_window is not None:
+            self.backtracking_window.close()
+            if self.backtracking_window is not None:
+                QTimer.singleShot(100, self.close)
+                event.ignore()
+                return
         self._tune_timer.stop()
         self._pending_tunes.clear()
         self._profile_pending = None
@@ -1829,7 +1868,6 @@ class CameraWindow(QWidget):
             self.intrinsic_window.close()
             if self.intrinsic_window is not None:
                 # Detection/fitting must finish before its QThread/UI is freed.
-                from PySide6.QtCore import QTimer
                 QTimer.singleShot(100, self.close)
                 event.ignore()
                 return

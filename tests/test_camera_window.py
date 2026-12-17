@@ -359,6 +359,30 @@ class CameraWindowTests(unittest.TestCase):
         self.wait_until(lambda: self.window._is_live and not self.window._busy)
         self.assertFalse(self.window.pcb_resume_button.isEnabled())
 
+    def test_backtracking_opens_live_and_fresh_captures_do_not_freeze_preview(self):
+        self.open_camera()
+        self.window._pcb_overlay_frame = np.zeros((20, 30, 3), np.uint8)
+        with patch('pcbvision.backtracking_window.load_context', side_effect=ValueError('No calibration')):
+            self.window.open_backtracking()
+        dialog = self.window.backtracking_window
+        try:
+            self.wait_until(lambda: self.window._is_live and not self.window._busy)
+            self.assertIsNone(self.window._pcb_overlay_frame)
+            frames = []
+            self.window.snapshot_ready.connect(frames.append)
+            dialog.capture()  # no job: no capture command
+            self.window.capture_snapshot()
+            self.wait_until(lambda: bool(frames) and not self.window._busy)
+            self.assertEqual(frames[0].shape, (1200, 1600, 3))
+            self.assertTrue(self.window._is_live)
+            # Even an old registration still cannot hide motion video.
+            self.window._pcb_overlay_frame = np.zeros((20, 30, 3), np.uint8)
+            self.window._show_preview(np.full((80, 100, 3), 170, np.uint8))
+            self.assertEqual(self.window._preview_image.pixelColor(50, 40).red(), 170)
+        finally:
+            dialog.close()
+            self.app.processEvents()
+
     def test_probe_registration_close_signal_fires_when_qt_hides_window(self):
         editor = HoleSelector()
         closed = []

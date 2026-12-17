@@ -70,7 +70,7 @@ class RobotLinkServer(QObject):
                 self.respond(200, snapshot)
 
             def do_POST(self):
-                if self.path not in ('/v1/relative-move', '/v1/plane-move'):
+                if self.path not in ('/v1/relative-move', '/v1/plane-move', '/v1/stop'):
                     self.respond(404, {'error': 'unknown endpoint'})
                     return
                 try:
@@ -82,6 +82,8 @@ class RobotLinkServer(QObject):
                         self.respond(403, {'accepted': False, 'error': 'invalid local session token'})
                         return
                     future = Future()
+                    if self.path == '/v1/stop':
+                        request['action'] = 'stop'
                     owner.move_requested.emit(request, future)
                     result = future.result(timeout=3.0)
                     self.respond(200 if result.get('accepted') else 409, result)

@@ -133,13 +133,15 @@ class ProductionProfileStore:
         return self.directory(name) / data['assets'][key]
 
     def save(self, name, camera_identity, parameters, image_size, board_layer, sources,
-             anchor_recipe, *, overwrite=False):
+             anchor_recipe, *, overwrite=False, backtracking=None):
         """Copy current validated setup into profile-local files and manifest."""
         name = _normalized_name(name)
         target = self.directory(name)
         manifest = target / 'profile.json'
         if manifest.exists() and not overwrite:
             raise ValueError('Production profile already exists; select it and use Save')
+        if backtracking is None and manifest.exists():
+            backtracking = self.load(name).get('backtracking')
         target.mkdir(parents=True, exist_ok=True)
 
         camera_store = self._camera_store(camera_identity)
@@ -204,7 +206,25 @@ class ProductionProfileStore:
             'camera_settings': camera_settings,
             'assets': asset_map,
         }
+        if backtracking is not None:
+            # Geometry fingerprints are checked before teaching/alignment;
+            # changed calibration keeps the record but requires reteaching.
+            data['backtracking'] = backtracking
         self.validate(data, check_assets=False)
         atomic_json(manifest, data)
         self.validate(data)
         return data
+
+    def save_backtracking(self, name, template):
+        """Atomically store the taught image pose in its existing product manifest."""
+        from .backtracking import finite
+        data = self.load(name)
+        if template.get('schema') != 1 or not template.get('fingerprint'):
+            raise ValueError('Invalid backtracking template')
+        finite(template['center_px'], (2,))
+        finite(template['pickup_xyz'], (3,))
+        finite(template['capture_xyz'], (3,))
+        finite([template['angle_deg'], template['capture_yaw_deg'], template['capture_z_mm'],
+                template['scale_px_per_mm']], (4,))
+        data['backtracking'] = template
+        atomic_json(self.manifest_path(name), data)
