@@ -7,7 +7,8 @@ import time
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import QCheckBox, QDialog, QLabel, QPushButton, QDoubleSpinBox, QVBoxLayout, QMessageBox
 
-from .backtracking import AlignmentRunner, load_context, validate_state, robot_pose
+from .backtracking import (AlignmentRunner, load_context,
+                           yaw_pivot_pose, build_pickup_offset, template_identity, validate_pickup_offset)
 from .robot_link_client import RobotStudioLink
 
 
@@ -17,9 +18,10 @@ class BacktrackingJob(QThread):
     succeeded = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, context, mode, pickup=None, xy_tolerance=.2, yaw_tolerance=.3, parent=None):
+    def __init__(self, context, mode, vision_reference=None,
+                 xy_tolerance=.2, yaw_tolerance=.3, parent=None):
         super().__init__(parent)
-        self.context, self.mode, self.pickup = context, mode, pickup
+        self.context, self.mode, self.vision_reference = context, mode, vision_reference
         self.xy_tolerance, self.yaw_tolerance = xy_tolerance, yaw_tolerance
         self.cancel = threading.Event()
         self.frame_ready = threading.Event()
@@ -53,20 +55,23 @@ class BacktrackingJob(QThread):
     def run(self):
         link = RobotStudioLink()
         try:
-            if self.mode == 'pickup':
-                state = link.state()
-                xyz, yaw = validate_state(state, self.context['planar'], capture_height=False)
-                payload = dict(xyz=xyz.tolist(), yaw_deg=yaw, token=state['token'],
-                               tool_signature=state['tool_signature'],
-                               fingerprint=self.context['fingerprint'])
+            runner = AlignmentRunner(self.context, link, self.capture, self.progress.emit,
+                                     self.cancel, self.xy_tolerance, self.yaw_tolerance)
+            if self.mode == 'reference':
+                payload = runner.record_vision_reference()
+            elif self.mode == 'target':
+                payload = dict(pickup_offset=build_pickup_offset(
+                    self.context.get('template'), link.state(), self.context['fingerprint'],
+                    self.context['planar']))
+            elif self.mode == 'teach':
+                template, result = runner.teach(self.vision_reference)
+                payload = dict(template=template, result=result)
+            elif self.mode == 'return':
+                payload = runner.return_to_yaw_pivot()
+            elif self.mode == 'apply_offset':
+                payload = runner.apply_pickup_offset(self.context.get('pickup_offset'))
             else:
-                runner = AlignmentRunner(self.context, link, self.capture, self.progress.emit,
-                                         self.cancel, self.xy_tolerance, self.yaw_tolerance)
-                if self.mode == 'teach':
-                    template, result = runner.teach(self.pickup)
-                    payload = dict(template=template, result=result)
-                else:
-                    payload = runner.align()
+                payload = runner.align()
             self.succeeded.emit(payload)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -77,7 +82,11 @@ class BacktrackingWindow(QDialog):
         super().__init__(camera, Qt.Window)
         self.camera = camera
         self.job = None
-        self.pickup = None
+        self.vision_reference = None
+        self.saved_pickup_offset = None
+        self._target_error = ''
+        self._yaw_pivot_available = False
+        self.saved_template = None
         self.close_pending = False
         self.preview = None
         self._last_preview_frame = None
@@ -85,18 +94,32 @@ class BacktrackingWindow(QDialog):
         # Protect the frozen camera recipe from edits while this workflow is
         # active. FR3 Studio is a separate process and retains its stop controls.
         self.setWindowModality(Qt.ApplicationModal)
-        self.resize(620, 460)
+        self.resize(700, 760)
         layout = QVBoxLayout(self)
-        intro = QLabel('1. Jog the nozzle onto the correct PCB pickup position, then record pickup.\n'
-                       '2. Lift ONLY workpiece Z to the calibrated capture height; teach the image template.\n'
-                       '3. For a new PCB, start at capture Z and align. Only XY/yaw moves are executed.\n\n'
-                       '1. 手动将吸嘴对准取料位置，记录取料位姿。\n'
-                       '2. 仅沿工件 Z 抬升至标定拍照高度，采集并保存模板。\n'
-                       '3. 新工件在拍照高度执行定位；只校正 XY/偏航，不下降、不控制真空。')
-        intro.setWordWrap(True); layout.addWidget(intro)
-        self.record = QPushButton('1 Record current pickup pose / 记录当前取料位姿')
+        intro = QLabel(
+            'Teach: 4 → place PCB in view → 1 → 2. Keep the PCB fixed, jog the nozzle '
+            'to its target, then Record nozzle target.\n'
+            'Run: 4 → 3 → 5. Button 5 applies XY/yaw at vision Z; descend manually.\n'
+            '示教：4 → 放入 PCB → 1 → 2。保持 PCB 不动，点动吸嘴到目标后记录吸嘴目标。\n'
+            '运行：4 → 3 → 5。第 5 步保持拍照高度，请手动下降。')
+        intro.setWordWrap(True)
+        # Preserve all setup instructions when Qt computes the dialog minimum;
+        # a wrapped QLabel can otherwise shrink and clip its first/last lines.
+        intro.setMinimumHeight(intro.heightForWidth(598))
+        layout.addWidget(intro)
+        self.record = QPushButton('1 Record initial vision position / 记录初始拍照位置')
         self.teach = QPushButton('2 Capture and save backtracking template / 拍照并保存回溯模板')
         self.align = QPushButton('3 Align PCB to template… / 将 PCB 对齐模板…')
+        self.target_record = QPushButton('Record nozzle target (absolute workpiece XYZ) / 记录吸嘴目标（绝对工件 XYZ）')
+        self.target_record.setToolTip('Jog XY and yaw to the desired nozzle pose before recording. '
+                                      'Saves target minus vision reference, including yaw (±20°). '
+                                      'Button 5 applies XY/yaw together in one MoveL at vision Z.')
+        self.apply_offset = QPushButton('5 Apply saved nozzle offset at vision Z… / 在拍照高度应用吸嘴偏移…')
+        self.return_yaw_pivot = QPushButton('4 Return to initial vision position… / 返回初始拍照位置…')
+        self.return_yaw_pivot.setToolTip('First planar XY capture / 平面标定的首个 XY 位姿')
+        self.return_yaw_pivot.clicked.connect(lambda: self.start('return'))
+        self.offset_summary = QLabel('No nozzle target taught for this template. / 当前模板尚未示教吸嘴目标。')
+        self.offset_summary.setWordWrap(True)
         self.template_overlay = QCheckBox('Show template contour and center (cyan) / 显示模板轮廓与中心（青色）')
         self.template_overlay.toggled.connect(self.toggle_template_overlay)
         legend = QLabel('Main window: live video. Orange box/center appears only after alignment.\n'
@@ -110,30 +133,45 @@ class BacktrackingWindow(QDialog):
         self.status = QLabel('Select a production profile; load the shared planar calibration once in Planar XY calibration.\n选择生产配置，并在平面标定中加载一次全局标定。')
         self.status.setWordWrap(True)
         try:
-            template = camera._production_store().load(camera._active_production_profile).get('backtracking')
+            profile = camera._production_store().load(camera._active_production_profile)
+            template = profile.get('backtracking')
             if template:
+                self.saved_template = template
                 self.xy_tolerance.setValue(template.get('xy_tolerance_mm', .2))
                 self.yaw_tolerance.setValue(template.get('yaw_tolerance_deg', .3))
                 self.status.setText(
-                    f"Saved target: center {template['center_px']}, angle {template['angle_deg']:.3f}°, "
-                    f"capture Z {template['capture_z_mm']:.3f} mm. / 已加载回溯模板")
+                    f"Saved image target: center {template['center_px']}, angle {template['angle_deg']:.3f}°")
+            offset = profile.get('pickup_offset')
+            if offset:
+                try:
+                    validate_pickup_offset(offset, template)
+                    self.saved_pickup_offset = offset
+                except ValueError as exc:
+                    self._target_error = str(exc)
         except Exception:
-            # start() provides the full actionable error on use; do not let
-            # a missing/old optional template prevent teaching its replacement.
-            pass
-        self.record.clicked.connect(lambda: self.start('pickup'))
+            pass  # start() reports any missing profile/calibration on use
+        self.record.clicked.connect(lambda: self.start('reference'))
         self.teach.clicked.connect(lambda: self.start('teach'))
         self.align.clicked.connect(lambda: self.start('align'))
+        self.target_record.clicked.connect(lambda: self.start('target'))
+        self.apply_offset.clicked.connect(lambda: self.start('apply_offset'))
         self.cancel.clicked.connect(self.cancel_job)
-        for widget in (self.record, self.teach, self.template_overlay, legend, self.xy_tolerance, self.yaw_tolerance, self.align, self.cancel, self.status):
+        for widget in (self.return_yaw_pivot, self.record, self.teach, self.target_record,
+                       self.offset_summary, self.template_overlay, legend, self.xy_tolerance,
+                       self.yaw_tolerance, self.align, self.apply_offset, self.cancel, self.status):
             layout.addWidget(widget)
         self.teach.setEnabled(False)
+        self.update_target_controls()
+        self.return_yaw_pivot.setEnabled(False)
         self.camera.snapshot_ready.connect(self.accept_frame)
         self.camera.worker.message.connect(self.camera_message)
         try:
             context = load_context(camera._production_store(), camera._active_production_profile,
                                    camera._camera_intrinsic_identity(), camera._capabilities)
             self.configure_preview(context)
+            yaw_pivot_pose(context['planar'])
+            self._yaw_pivot_available = True
+            self.return_yaw_pivot.setEnabled(True)
         except Exception as exc:
             self.template_overlay.setEnabled(False)
             self.template_overlay.setToolTip(str(exc))
@@ -141,6 +179,33 @@ class BacktrackingWindow(QDialog):
                            'QDoubleSpinBox {background:#151d27;color:#edf1f7} '
                            'QPushButton {background:#34485b;color:#edf1f7;padding:8px} '
                            'QPushButton:disabled {color:#82909d;background:#263441}')
+
+    def update_target_controls(self):
+        try:
+            template_identity(self.saved_template)
+            ready = True
+        except ValueError:
+            ready = False
+        self.target_record.setEnabled(ready and self.job is None)
+        self.apply_offset.setEnabled(self.saved_pickup_offset is not None and self.job is None)
+        reason = ('Wait for the current operation to finish.' if self.job is not None else
+                  self._target_error or 'No nozzle target saved. Jog to the target and click Record nozzle target.')
+        self.apply_offset.setToolTip('Apply the saved XY/yaw offset at vision Z.'
+                                    if self.apply_offset.isEnabled() else reason)
+        if self.saved_pickup_offset:
+            offset = self.saved_pickup_offset
+            def xyz(values):
+                return ', '.join(f'{v:.3f}' for v in values)
+            self.offset_summary.setText(
+                f"Vision reference XYZ: [{xyz(offset['from_xyz'])}] mm\n"
+                f"Nozzle target XYZ: [{xyz(offset['target_xyz'])}] mm\n"
+                f"Target − reference: ΔX {offset['dx_mm']:+.3f}, ΔY {offset['dy_mm']:+.3f}, "
+                f"ΔZ {offset['dz_mm']:+.3f} mm; Δyaw {offset['yaw_delta_deg']:+.3f}°.\n"
+                'Target Z is recorded only. Button 5 holds current vision Z. / 目标 Z 仅记录，第 5 步保持拍照高度。')
+        else:
+            self.offset_summary.setText('Button 5 unavailable: ' + (self._target_error or
+                'No nozzle target saved. Jog to the target and click Record nozzle target.') +
+                '\n第 5 步不可用：吸嘴目标尚未成功保存，请确认记录结果。')
 
     def configure_preview(self, context):
         from .backtracking_preview import BacktrackingPreview
@@ -176,32 +241,75 @@ class BacktrackingWindow(QDialog):
                 raise ValueError('Open the camera and activate a saved production profile; wait for tuning to finish')
             context = load_context(self.camera._production_store(), self.camera._active_production_profile,
                                    self.camera._camera_intrinsic_identity(), self.camera._capabilities)
-            if mode == 'teach' and (not self.pickup or self.pickup['fingerprint'] != context['fingerprint']):
-                raise ValueError('Record pickup again after changing production calibration')
+            self.saved_template = context.get('template')
+            try:
+                self.saved_pickup_offset = validate_pickup_offset(context.get('pickup_offset'), self.saved_template)
+            except ValueError as exc:
+                self.saved_pickup_offset = None
+                if context.get('pickup_offset') is not None:
+                    self._target_error = str(exc)
+            yaw_pivot_pose(context['planar'])
+            self._yaw_pivot_available = True
+            self.return_yaw_pivot.setEnabled(True)
+            if mode == 'teach' and (not self.vision_reference or
+                    self.vision_reference['fingerprint'] != context['fingerprint']):
+                raise ValueError('Record initial vision position with button 1 before capturing the template')
+            if mode == 'target':
+                template_identity(context.get('template'))
+            if mode == 'apply_offset':
+                offset = validate_pickup_offset(context.get('pickup_offset'), context.get('template'))
+                if offset['fingerprint'] != context['fingerprint']:
+                    raise ValueError('Teach a nozzle target for the current production calibration first')
+                prompt = (f"Apply saved nozzle offset from the aligned TCP pose?\n"
+                          f"Reference XYZ: {offset['from_xyz']} mm\n"
+                          f"Recorded target XYZ: {offset['target_xyz']} mm\n"
+                          f"ΔX={offset['dx_mm']:+.3f} mm, ΔY={offset['dy_mm']:+.3f} mm, "
+                          f"Δyaw={offset['yaw_delta_deg']:+.3f}°.\n"
+                          "Taught offset limit: 100 mm total XY / ±20° yaw; "
+                          "one straight MoveL combines XY and yaw; Studio plane bounds still apply.\n"
+                          "The XY vector follows the alignment yaw. Current vision Z remains fixed; "
+                          "the recorded surface Z is not commanded. Check path clearance.\n\n"
+                          "从已对齐位姿应用吸嘴 XY/偏航偏移？保持当前拍照高度，不下降至记录的目标表面 Z。")
+                if QMessageBox.question(self, 'Review nozzle offset / 确认吸嘴偏移', prompt,
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
             if mode == 'align':
                 if not context['template'] or context['template']['fingerprint'] != context['fingerprint']:
                     raise ValueError('Teach a template for the current saved calibration first')
-                prompt = ('Run camera-guided XY/yaw alignment at the saved capture Z?\n'
+                prompt = ('Run coordinated camera-guided XY/yaw alignment at the saved capture Z?\n'
                           'Allowed range: ±20 mm on each axis, ±20° yaw; each move obeys Studio jog limits '
-                          'and the existing 10 mm / 10° camera cap. Re-image after every move, up to 16 corrections.\n'
+                          'and the existing 10 mm / 10° camera cap. XY and yaw share one MoveL target. Re-image after every move, up to 16 corrections.\n'
                           'Review clearance for the nozzle and camera throughout the correction area.\n'
-                          'No descent or vacuum action.\n\n在拍照高度执行闭环 XY/偏航定位？请检查整个校正区域的运动空间。')
+                          'No descent or vacuum action.\n\n在拍照高度同步执行闭环 XY/偏航定位？请检查整个校正区域的运动空间。')
                 if QMessageBox.question(self, 'Review alignment / 确认定位', prompt,
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
+            if mode == 'return':
+                pivot_xyz, pivot_rpy = yaw_pivot_pose(context['planar'])
+                prompt = ('Return to the first XY capture in the shared planar calibration, where its three yaw captures were taken?\n'
+                          f'Workpiece XYZ: {pivot_xyz[0]:.2f}, {pivot_xyz[1]:.2f}, {pivot_xyz[2]:.2f} mm; '
+                          f'base TCP RPY: {pivot_rpy[0]:.2f}, {pivot_rpy[1]:.2f}, {pivot_rpy[2]:.2f} degrees.\n'
+                          'This is a real robot move. Check nozzle, board and path clearance. One MoveL is limited to 100 mm and 20°; '
+                          'the target must be inside Studio plane bounds. Vacuum is not operated.\n\n'
+                          '返回全局平面标定中首个 XY 位姿（即三个偏航采样的轴心）？这是真实运动，请确认吸嘴、工件及运动空间。')
+                if QMessageBox.question(self, 'Review yaw-pivot return / 确认返回偏航轴心', prompt,
                                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                     return
             self.configure_preview(context)
             if self.preview:
                 self.preview.result = None
             self.refresh_preview()
-            job = BacktrackingJob(context, mode, self.pickup, self.xy_tolerance.value(),
-                                  self.yaw_tolerance.value(), self)
+            job = BacktrackingJob(context, mode, self.vision_reference,
+                                  self.xy_tolerance.value(), self.yaw_tolerance.value(), self)
             self.job = job
             job.capture_requested.connect(self.capture)
             job.progress.connect(self.progress)
             job.succeeded.connect(self.success)
             job.failed.connect(self.failure)
             job.finished.connect(self.finished_job)
-            for w in (self.record, self.teach, self.align, self.xy_tolerance, self.yaw_tolerance): w.setEnabled(False)
+            for w in (self.target_record, self.apply_offset, self.record,
+                      self.teach, self.align, self.return_yaw_pivot,
+                      self.xy_tolerance, self.yaw_tolerance): w.setEnabled(False)
             self.cancel.setEnabled(True)
             self.status.setText('Working… / 正在处理…')
             job.start()
@@ -229,24 +337,67 @@ class BacktrackingWindow(QDialog):
     def progress(self, payload):
         # Intermediate detections drive the control loop only. Painting them
         # would freeze/obscure the video exactly while the robot is moving.
-        self.status.setText(f"Correction {payload['iteration']}: center error {payload['center_error_mm']:.3f} mm, "
-                            f"yaw error {payload['angle_error_deg']:.3f}° / 当前定位误差")
-        self.camera._message('Backtracking: ' + self.status.text())
+        # Number measurements from one (the initial image), not corrections
+        # from zero. This is sent through CameraWindow._message so the same
+        # per-step feedback appears in both the app status and launcher log.
+        step = int(payload['iteration']) + 1
+        result = payload['result']
+        template = self.job.context['template'] if self.job else {}
+        text = (f"Alignment measurement {step}: measured center error "
+                f"{payload['center_error_mm']:.3f} mm, measured yaw error "
+                f"{payload['angle_error_deg']:.3f}°; observed center="
+                f"({result['center_px'][0]:.1f}, {result['center_px'][1]:.1f}) px, "
+                f"observed yaw={result['angle_deg']:.3f}°, template center="
+                f"({template.get('center_px', [0, 0])[0]:.1f}, "
+                f"{template.get('center_px', [0, 0])[1]:.1f}) px, "
+                f"template yaw={template.get('angle_deg', 0.):.3f}°")
+        self.status.setText(text + ' / 当前测量误差')
+        self.camera._message(text)
 
     def success(self, payload):
         if self.job is None or self.job.cancel.is_set(): return
         try:
-            if self.job.mode == 'pickup':
-                self.pickup = payload
-                self.status.setText(f"Pickup recorded: {payload['xyz']}, yaw {payload['yaw_deg']:.3f}°. "
-                                    'Lift only workpiece Z to the saved capture height. / 已记录取料位姿，请仅抬升工件 Z。')
+            if self.job.mode == 'reference':
+                self.vision_reference = payload
+                self.status.setText(f"Initial vision position recorded: {payload['xyz']}, yaw {payload['yaw_deg']:.3f}°. "
+                                    'Keep robot and PCB still; click 2 to capture template. / 保持机器人和 PCB 不动，点击 2 保存模板。')
+            elif self.job.mode == 'target':
+                offset = payload['pickup_offset']
+                self.camera._production_store().save_pickup_offset(self.job.context['name'], offset)
+                self.saved_pickup_offset = offset
+                self._target_error = ''
+                self.update_target_controls()
+                self.status.setText(
+                    f"Nozzle target saved to {self.job.context['name']}: {offset['target_xyz']} mm. "
+                    f"Target − vision reference: ΔX {offset['dx_mm']:+.3f}, ΔY {offset['dy_mm']:+.3f}, "
+                    f"ΔZ {offset['dz_mm']:+.3f} mm; yaw {offset['yaw_delta_deg']:+.3f}°. "
+                    'Run 4 → 3 → 5. Target Z is recorded only. / 运行 4 → 3 → 5，目标 Z 仅记录。')
             elif self.job.mode == 'teach':
                 self.camera._production_store().save_backtracking(self.job.context['name'], payload['template'])
+                self.saved_template = payload['template']
+                self.saved_pickup_offset = None
+                self._target_error = 'New template saved; jog to the nozzle target and record it again.'
+                self.offset_summary.setText('New vision template saved. Jog the nozzle to the target on this PCB, then Record nozzle target. / 新模板已保存，请点动吸嘴到该 PCB 目标后记录。')
                 if self.preview:
                     self.preview.template = payload['template']
                     self.template_overlay.setEnabled(True)
                     self.template_overlay.setChecked(True)
-                self.status.setText('Backtracking template saved in production profile. / 回溯模板已保存到生产配置。')
+                self.status.setText('Vision template saved. Keep PCB fixed, jog nozzle to target and click Record nozzle target. / 模板已保存；保持 PCB 不动，点动吸嘴到目标并记录。')
+            elif self.job.mode == 'return':
+                self.status.setText(f"Returned to first planar XY yaw pivot: {payload['pivot_xyz']} · "
+                                    f"{payload['distance_mm']:.2f} mm travelled. / 已返回平面标定偏航轴心")
+            elif self.job.mode == 'apply_offset':
+                if payload.get('skipped'):
+                    self.status.setText(
+                        f"No movement needed: saved pickup offset is effectively zero "
+                        f"(XY {payload['offset_distance_mm']:.6f} mm, yaw {payload['offset_yaw_deg']:+.6f}°). "
+                        "No robot command was sent. If a different target is expected, jog the nozzle there and Record nozzle target again. / "
+                        "保存的 XY/偏航偏移接近零，未发送运动。若目标有误，请点动吸嘴到目标后重新记录。")
+                else:
+                    self.status.setText(
+                        f"Nozzle XY/yaw offset applied in one MoveL: workpiece Z stayed at "
+                        f"{payload['held_z_mm']:.3f} mm. Manually descend to verify pickup. / "
+                        "已用一条 MoveL 应用 XY/偏航偏移，工件 Z 保持不变；请手动下降验证。")
             else:
                 if self.preview:
                     self.preview.result = payload['result']
@@ -259,6 +410,9 @@ class BacktrackingWindow(QDialog):
             self.failure(str(exc))
 
     def failure(self, message):
+        if self.job is not None and self.job.mode == 'target':
+            self._target_error = message
+            self.update_target_controls()
         self.status.setText('Backtracking stopped / 回溯定位停止: ' + message)
         self.camera._message(self.status.text())
 
@@ -272,7 +426,9 @@ class BacktrackingWindow(QDialog):
         self.job = None
         if job: job.deleteLater()
         for w in (self.record, self.align, self.xy_tolerance, self.yaw_tolerance): w.setEnabled(True)
-        self.teach.setEnabled(self.pickup is not None)
+        self.update_target_controls()
+        self.return_yaw_pivot.setEnabled(self._yaw_pivot_available)
+        self.teach.setEnabled(self.vision_reference is not None)
         self.cancel.setEnabled(False)
         if self.close_pending: QTimer.singleShot(0, self.close)
 

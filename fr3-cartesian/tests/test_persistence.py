@@ -54,6 +54,11 @@ def test_xyz_coordinate_frame_setting_is_validated_and_restored(document):
         decode_calibration(document)
 
 
+def test_legacy_workpiece_speed_below_new_minimum_is_migrated_to_three_percent(document):
+    document['xyz']['speed'] = .5
+    assert decode_calibration(document)['xyz']['speed'] == 3
+
+
 def test_camera_handeye_calibration_is_validated_and_restored(document):
     sample = dict(tcp_base=[300, 0, 350, 180, 0, 0],
                   board_camera_rvec=[0, 0, 0], board_camera_t=[0, 0, 60],
@@ -163,7 +168,7 @@ def test_legacy_plane_is_blocked_until_reteach_and_frame_provenance_survives_sav
     ('slot', 99),
     ('workpiece_slot', 0),
     ('workpiece_slot', 15),
-    ('xyz', {'speed':100}),
+    ('xyz', {'speed':101}),
     ('plane_draft', {'points': [[0, 0, 0]]*4}),
 ])
 def test_invalid_saved_data_is_rejected(document, key, value):
@@ -247,12 +252,18 @@ def test_autosave_restart_keeps_planes_draft_and_xyz_without_robot_commands(tmp_
         window.tool_applied = True
         with QSignalBlocker(window.arm):
             window.arm.setChecked(True)
+        window.refresh()
+        assert window.speed.isEnabled()
+        assert not window.step.isEnabled()
+        window.speed.setValue(100)
     finally:
         window.close()
 
     restored = MainWindow(settings=settings, language=language)
     try:
         assert [p.name for p in restored.planes] == ['Pick plane', 'Place / 放料']
+        assert restored.speed.minimum()==3 and restored.speed.maximum()==100
+        assert restored.speed.value()==100
         assert restored.current_plane().name == 'Place / 放料'
         assert restored.plane_list.currentRow() == 1
         assert restored.plane_points == document['plane_draft']['points']
@@ -261,7 +272,7 @@ def test_autosave_restart_keeps_planes_draft_and_xyz_without_robot_commands(tmp_
         assert restored.workpiece_slot.value() == 4
         assert restored.last_plane_application is None
         assert not restored.plane_replace_confirm.isChecked()
-        assert restored.step.value() == 2.5 and restored.speed.value() == 6
+        assert restored.step.value() == 2.5 and restored.speed.value() == 100
         assert restored.hold.isChecked()
         assert [w.value() for w in restored.targets] == [12.34, 20, 30]
         assert restored.tabs.currentIndex() == 2
@@ -353,26 +364,33 @@ def test_jog_speeds_restore_with_legacy_joystick_tab_and_no_input_profile_loadin
     settings=QSettings(str(tmp_path/'jogs.ini'),QSettings.IniFormat)
     profile=tmp_path/'joystick-profile.json';profile.write_text('{retired profile: do not parse}')
     document['active_tab']=3
-    document['jog']=dict(joint_speed=2,tcp_speed=7,joint_limit=1.5,linear_limit=12,rotation_limit=2.5)
+    document['jog']=dict(joint_speed=2,tcp_speed=95,joint_limit=1.5,linear_limit=12,rotation_limit=15)
+    document['xyz']['speed']=75
     write_calibration(tmp_path/'calibration-session.json',document)
     window=MainWindow(settings=settings,language=language)
     try:
         assert window.tabs.count()==4 and window.tabs.currentIndex()==2
         assert not hasattr(window,'pendant')
-        assert window.base_jog_speed.value()==window.base_jog_speed_slider.value()==7
+        assert window.base_jog_speed.value()==window.base_jog_speed_slider.value()==95
         assert window.jog_speed.value()==2
-        assert window.base_linear_limit.value()==12 and window.base_rotation_limit.value()==2.5
+        assert window.base_linear_limit.value()==12 and window.base_rotation_limit.value()==15
+        assert window.base_rotation_limit.maximum()==20
+        assert window.base_jog_speed.maximum()==window.base_jog_speed_slider.maximum()==100
+        assert window.speed.maximum()==100 and window.speed.value()==75
         assert window.joint_limit.value()==1.5
         assert window.client.process is None and not window.connected
         assert not window.teach_enabled.isChecked() and not window.arm.isChecked()
         assert 'Cannot restore' not in window.messages.toPlainText()
         window.base_jog_speed_slider.setValue(6)
+        window.base_rotation_limit.setValue(20)
     finally:
         window.close();app.processEvents()
     assert profile.read_text()=='{retired profile: do not parse}'
     restored=MainWindow(settings=settings,language=language)
     try:
         assert restored.base_jog_speed.value()==restored.base_jog_speed_slider.value()==6
+        assert restored.base_rotation_limit.value()==20
+        assert restored.speed.value()==75
         assert restored.jog_speed.value()==2 and restored.tabs.currentIndex()==2
         assert not restored.teach_enabled.isChecked() and restored.client.process is None
         assert len(restored.planes)==2 and restored.tool_result is not None

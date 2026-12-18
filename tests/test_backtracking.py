@@ -5,7 +5,8 @@ import threading
 import numpy as np
 import pytest
 
-from pcbvision.backtracking import AlignmentRunner, correction, rotation, validate_state
+from pcbvision.backtracking import (AlignmentRunner, correction, rotation, validate_state,
+                                    build_pickup_offset)
 
 
 class Scene:
@@ -29,11 +30,15 @@ class Scene:
         self.planar = dict(schema=3, method='opencv-12pose-xy-yaw-undistorted', plane_signature='plane',
             calibration=dict(translation=dict(matrix=np.column_stack([self.j, [1., 2.]]).tolist()),
                 rotation_orbit_basis_px=self.B.tolist(), rotation_center_px=self.pivot.tolist(),
-                reference_yaw_deg=self.ref, calibration_z_mm=50.))
+                reference_yaw_deg=self.ref, calibration_z_mm=50.),
+            samples=[dict(capture_kind='xy' if i < 9 else 'yaw',
+                          robot_xy_mm=[0., 0.] if i in (0, 9, 10, 11) else [float(i), 0.],
+                          robot_z_mm=50., tcp_rpy_deg=[0., 0., 17.]) for i in range(12)])
         pose = self.image()
         self.template = dict(schema=1, fingerprint='geometry', center_px=pose['center_px'].tolist(),
                              angle_deg=pose['angle_deg'], scale_px_per_mm=40., capture_z_mm=50.,
-                             tool_signature='tool')
+                             tool_signature='tool', plane_signature='plane', workflow='vision-first', template_id='template-1',
+                             capture_xyz=[0., 0., 50.], capture_yaw_deg=17., capture_tcp_base=[0.,0.,50.,0.,0.,17.])
         self.context = dict(planar=self.planar, template=self.template, fingerprint='geometry',
                             board=None, intrinsics=None, reference=None, recipe=None)
 
@@ -45,9 +50,13 @@ class Scene:
     def state(self):
         self.ticks += 1
         return dict(token='session', tool_signature='tool', fresh=True, safe=True, real_robot=True,
-                    capture_ready=True, motion_ready=True, plane_signature='plane',
+                    camera_motion_capabilities=['coordinated_xy_yaw', 'motion_outcomes', 'planar_yaw_pivot_return', 'single_nozzle_offset'],
+                    camera_motion=dict(id=1, status='completed'),
+                    capture_ready=True, motion_ready=True, stopped=True, controller_stopped=True,
+                    plane_signature='plane',
                     plane_xyz=self.tcp.tolist(), tcp_rpy=[0., 0., self.yaw],
-                    tcp=[*self.tcp, 0., 0., self.yaw], plane=dict(basis=np.eye(3).tolist()),
+                    tcp=[*self.tcp, 0., 0., self.yaw],
+                    plane=dict(origin=[0., 0., 0.], basis=np.eye(3).tolist()),
                     feedback_time=self.ticks, linear_travel_limit_mm=5., rotation_travel_limit_deg=6.)
 
     def move_relative(self, state, dx, dy, **kwargs):
@@ -55,6 +64,12 @@ class Scene:
         self.tcp[:2] += [dx, dy]
         self.yaw += kwargs['yaw_delta_deg']
         return {'accepted': True}
+
+    def move_to_plane(self, state, xyz, rpy):
+        self.tcp[:] = xyz
+        self.yaw = float(rpy[2])
+        self.commands.append(('pickup', list(xyz), list(rpy)))
+        return {'accepted': True, 'motion_id': 1}
 
     def stop(self): self.stops += 1
     def sleep(self, delay): self.t += delay
@@ -81,7 +96,7 @@ def test_combined_correction_uses_tcp_pivot_and_affine_angle_not_image_center(mi
 
 
 @pytest.mark.parametrize('mirrored', [True, False])
-def test_closed_loop_rotates_reimages_translates_and_verifies(monkeypatch, mirrored):
+def test_closed_loop_coordinates_xy_yaw_reimages_and_verifies(monkeypatch, mirrored):
     s = Scene(mirrored)
     angle = -18.
     s.point = rotation(angle) @ s.point + [12., -8.]
@@ -89,7 +104,7 @@ def test_closed_loop_rotates_reimages_translates_and_verifies(monkeypatch, mirro
     result = s.runner(monkeypatch).align()
     assert result['center_error_mm'] < .001
     assert result['angle_error_deg'] < .001
-    assert len(s.commands) >= 5
+    assert len(s.commands) >= 3
     assert s.tcp[2] == 50.
     assert s.stops == 0
     for dx, dy, kw in s.commands:
@@ -97,7 +112,8 @@ def test_closed_loop_rotates_reimages_translates_and_verifies(monkeypatch, mirro
         assert abs(kw['yaw_delta_deg']) <= 6.
         assert kw['expected_z_mm'] == 50.
         assert kw['require_capture_pose']
-        assert not (kw['yaw_delta_deg'] and np.hypot(dx, dy))
+    assert s.commands[0][2]['yaw_delta_deg'] != 0
+    assert np.hypot(*s.commands[0][:2]) > .05
 
 
 @pytest.mark.parametrize('failure', ['z', 'plane', 'tool', 'stale', 'range_xy', 'range_yaw', 'fingerprint'])
@@ -145,20 +161,165 @@ def test_cancel_while_inflight_stops_and_never_sends_next_command(monkeypatch):
     event = threading.Event()
     original = s.move_relative
     def move(*args, **kwargs):
-        original(*args, **kwargs); event.set()
+        response = original(*args, **kwargs)
+        event.set()
+        return response
     s.move_relative = move
     with pytest.raises(ValueError, match='cancelled'): s.runner(monkeypatch, cancel=event).align()
     assert len(s.commands) == 1 and s.stops == 1
 
 
-def test_teach_requires_z_only_lift_and_saves_both_heights(monkeypatch):
+def make_offset(scene, xyz=(-8., 4., 12.), yaw=22.):
+    state = scene.state()
+    state.update(plane_xyz=list(xyz), tcp=[*xyz, 0., 0., yaw], tcp_rpy=[0., 0., yaw])
+    return build_pickup_offset(scene.context['template'], state, 'geometry', scene.planar)
+
+
+def test_template_records_initial_vision_pose_and_refuses_jog_between_1_and_2(monkeypatch):
     s = Scene()
-    pickup = dict(xyz=[0., 0., 12.], yaw_deg=17., token='session', tool_signature='tool')
-    template, _ = s.runner(monkeypatch).teach(pickup)
-    assert template['pickup_xyz'][2] == 12.
-    assert template['capture_z_mm'] == 50.
-    s.tcp[0] = 1.
-    with pytest.raises(ValueError, match='Lift only Z'): s.runner(monkeypatch).teach(pickup)
+    runner = s.runner(monkeypatch)
+    reference = runner.record_vision_reference()
+    template, _ = runner.teach(reference)
+    assert template['capture_xyz'] == [0., 0., 50.]
+    assert template['workflow'] == 'vision-first' and template['template_id']
+    again, _ = s.runner(monkeypatch).teach(reference)
+    assert again['template_id'] != template['template_id']
+    s.tcp[0] += 1.
+    with pytest.raises(ValueError, match='TCP moved'):
+        s.runner(monkeypatch).teach(reference)
+    with pytest.raises(ValueError, match='initial vision position'):
+        s.runner(monkeypatch).record_vision_reference()
+    assert not s.commands
+
+
+@pytest.mark.parametrize('xy', [(-28., 4.), (60., 80.)])
+def test_taught_nozzle_offset_uses_one_xy_yaw_command(monkeypatch, xy):
+    s = Scene()
+    offset = make_offset(s, [*xy, 12.])
+    # Alignment may rotate the taught vector; its norm, not individual axes,
+    # defines the offset range. Send the entire transform in one command.
+    s.yaw += 12.
+    result = s.runner(monkeypatch).apply_pickup_offset(offset)
+    np.testing.assert_allclose(s.tcp[:2], rotation(12.) @ xy, atol=1e-8)
+    assert s.tcp[2] == 50.
+    assert result['steps'] == 1 and len(s.commands) == 1
+    assert s.commands[0][2]['motion_kind'] == 'taught_nozzle_offset'
+    assert s.commands[0][2]['yaw_delta_deg'] == 5.
+
+
+@pytest.mark.parametrize('xyz,yaw', [([100.1, 0., 12.], 17.), ([0., 0., 12.], 37.1)])
+def test_taught_nozzle_offset_rejects_excess_total_distance_or_yaw(xyz, yaw):
+    s = Scene()
+    with pytest.raises(ValueError, match='100 mm total XY'):
+        make_offset(s, xyz, yaw)
+    assert not s.commands and s.stops == 0
+
+
+def test_nozzle_offset_is_absolute_target_minus_immutable_vision_reference():
+    s = Scene()
+    # Use non-zero reference coordinates to catch subtraction/sign mistakes.
+    s.template['capture_xyz'] = [2., -3., 50.]
+    s.template['capture_yaw_deg'] = 17.
+    offset = make_offset(s, [8., 4., 12.], 22.)
+    assert offset['schema'] == 2
+    assert offset['dx_mm'] == pytest.approx(6.)
+    assert offset['dy_mm'] == pytest.approx(7.)
+    assert offset['dz_mm'] == pytest.approx(-38.)
+    assert offset['yaw_delta_deg'] == pytest.approx(5.)
+    assert offset['from_xyz'] == [2., -3., 50.]
+    assert offset['target_xyz'] == [8., 4., 12.]
+    again = make_offset(s, [8., 4., 12.], 22.)
+    assert again == offset  # repeated target recording must never replace origin
+
+
+@pytest.mark.parametrize('dx,dy,yaw', [(0., 0., 0.), (-.00056095584, .00031324773, 1.6879e-8),
+                                    (.049, 0., .00009)])
+def test_subminimum_pickup_offset_never_sends_move_or_stop(monkeypatch, dx, dy, yaw):
+    s = Scene()
+    offset = make_offset(s, [dx, dy, 12.], 17.+yaw)
+    result = s.runner(monkeypatch).apply_pickup_offset(offset)
+    assert result['skipped'] and result['steps'] == 0
+    assert result['offset_distance_mm'] == pytest.approx(np.hypot(dx, dy))
+    assert not s.commands and s.stops == 0
+    np.testing.assert_array_equal(s.tcp, [0., 0., 50.])
+
+
+@pytest.mark.parametrize('dx,yaw', [(.05, 0.), (0., 1.)])
+def test_valid_small_translation_and_yaw_only_offsets_still_move(monkeypatch, dx, yaw):
+    s = Scene()
+    offset = make_offset(s, [dx, 0., 12.], 17.+yaw)
+    result = s.runner(monkeypatch).apply_pickup_offset(offset)
+    assert not result.get('skipped') and result['steps'] == 1
+    assert len(s.commands) == 1 and s.stops == 0
+
+
+def test_apply_pickup_offset_uses_workpiece_frame_and_preserves_vision_z(monkeypatch):
+    s = Scene()
+    s.template['capture_xyz'][2] = 50.08
+    offset = make_offset(s)
+    result = s.runner(monkeypatch).apply_pickup_offset(offset)
+    np.testing.assert_allclose(s.tcp, [-8., 4., 50.])
+    assert s.yaw == pytest.approx(22.)
+    assert result['steps'] == 1
+    assert offset['target_xyz'][2] == 12.  # stored surface Z is NOT sent
+    for dx, dy, kw in s.commands:
+        assert kw['coordinate_frame'] == 'workpiece'
+        assert kw['expected_z_mm'] == 50. and kw.get('dz_mm', 0.) == 0.
+
+
+@pytest.mark.parametrize('mirrored', [False, True])
+@pytest.mark.parametrize('angle', [-19., 19.])
+def test_capture_reteach_align_then_apply_offset_follows_displaced_rotated_pcb(monkeypatch, mirrored, angle):
+    s = Scene(mirrored)
+    reference = s.runner(monkeypatch).record_vision_reference()
+    for _ in range(2):
+        template, _ = s.runner(monkeypatch).teach(reference)
+        s.context['template'] = template
+    offset = make_offset(s)
+    saved = copy.deepcopy(offset)
+    shift = np.array([8., -6.])
+    s.point = rotation(angle) @ s.point + shift
+    s.board_angle += angle
+    s.runner(monkeypatch).align()
+    np.testing.assert_allclose(s.tcp[:2], shift, atol=1e-8)
+    assert s.yaw == pytest.approx(s.ref+angle)
+    s.tcp[2] = 50.12
+    before = s.tcp.copy()
+    commands_before = len(s.commands)
+    runner = s.runner(monkeypatch)
+    runner.capture = lambda: pytest.fail('Offset-only action must not capture')
+    result = runner.apply_pickup_offset(offset)
+    expected = np.r_[rotation(angle) @ [-8., 4.] + shift, before[2]]
+    np.testing.assert_allclose(s.tcp, expected, atol=1e-8)
+    np.testing.assert_allclose(result['target_xyz'], expected, atol=1e-8)
+    assert result['target_yaw_deg'] == pytest.approx(s.ref+angle+5.)
+    assert s.yaw == pytest.approx(result['target_yaw_deg'])
+    assert result['held_z_mm'] == before[2]
+    assert len(s.commands) == commands_before + 1
+    dx, dy, kw = s.commands[-1]
+    np.testing.assert_allclose([dx, dy], rotation(angle) @ [-8., 4.])
+    assert kw['yaw_delta_deg'] == 5. and kw.get('dz_mm', 0.) == 0.
+    assert offset == saved
+
+
+@pytest.mark.parametrize('failure', ['z', 'saved_z', 'tool', 'plane', 'fingerprint', 'stale',
+                                     'template', 'legacy', 'bad_delta'])
+def test_apply_offset_still_refuses_invalid_height_and_calibration(monkeypatch, failure):
+    s = Scene()
+    offset = make_offset(s)
+    if failure == 'z': s.tcp[2] = 50.6
+    if failure == 'saved_z': offset['from_xyz'][2] = 51.
+    if failure == 'tool': offset['tool_signature'] = 'different'
+    if failure == 'plane': offset['plane_signature'] = 'different'
+    if failure == 'fingerprint': offset['fingerprint'] = 'different'
+    if failure == 'template': offset['template_id'] = 'previous-template'
+    if failure == 'legacy': offset['schema'] = 1
+    if failure == 'bad_delta': offset['dx_mm'] = 0.
+    if failure == 'stale':
+        state = s.state
+        s.state = lambda: {**state(), 'fresh': False}
+    with pytest.raises(ValueError):
+        s.runner(monkeypatch).apply_pickup_offset(offset)
     assert not s.commands
 
 
@@ -196,8 +357,9 @@ def test_noisy_registration_converges_with_configured_tolerances(monkeypatch):
 
 def test_teach_rejects_changed_session(monkeypatch):
     s = Scene()
-    pickup = dict(xyz=[0., 0., 12.], yaw_deg=17., token='previous-session', tool_signature='tool')
-    with pytest.raises(ValueError, match='session changed'): s.runner(monkeypatch).teach(pickup)
+    reference = s.runner(monkeypatch).record_vision_reference()
+    reference['token'] = 'previous-session'
+    with pytest.raises(ValueError, match='session changed'): s.runner(monkeypatch).teach(reference)
 
 
 def test_robot_move_during_detection_cannot_report_success(monkeypatch):
@@ -265,3 +427,111 @@ def test_saved_bundle_context_checks_intrinsics_and_detects_changed_geometry(tmp
             load_context(store, 'test', identity, camera_parameters())
         lens.write_text(json.dumps(changed))
     assert load_context(store, 'test', identity, camera_parameters())['fingerprint'] != context['fingerprint']
+
+
+@pytest.mark.parametrize('mirrored', [True, False])
+@pytest.mark.parametrize('angle', [-18., 18.])
+def test_partial_yaw_translation_predicts_actual_commanded_pose(mirrored, angle):
+    from pcbvision.backtracking import translation_for_yaw
+    s = Scene(mirrored)
+    s.point = rotation(angle) @ s.point + [6., -4.]
+    s.board_angle += angle
+    partial_yaw = np.copysign(4., angle)
+    translation = translation_for_yaw(s.planar, s.template, s.image(), s.yaw, partial_yaw)
+    s.tcp[:2] += translation
+    s.yaw += partial_yaw
+    np.testing.assert_allclose(s.image()['center_px'], s.template['center_px'], atol=1e-8)
+    # Only the commanded fraction of yaw has been applied, while XY was
+    # computed for that fraction rather than for the full remaining angle.
+    remaining = correction(s.planar, s.template, s.image(), s.yaw)
+    assert remaining['yaw_deg'] == pytest.approx(angle-partial_yaw)
+
+
+def test_older_studio_is_rejected_before_capture_move_or_stop(monkeypatch):
+    s = Scene(); s.point += [4., 0.]; s.board_angle += 5.
+    state = s.state
+    def older_state():
+        result = state()
+        result.pop('camera_motion_capabilities')
+        return result
+    s.state = older_state
+    runner = s.runner(monkeypatch)
+    runner.capture = lambda: pytest.fail('Must detect old Studio before camera capture')
+    with pytest.raises(ValueError, match='Restart FR3/Cartesian Studio'):
+        runner.align()
+    assert not s.commands and s.stops == 0
+
+
+def test_return_to_first_planar_xy_yaw_pivot_waits_for_stable_feedback():
+    s = Scene()
+    s.tcp[:] = [3., 4., 20.]
+    s.yaw = 22.
+    runner = AlignmentRunner(s.context, s, lambda: None, clock=s.clock, pause=s.sleep)
+    result = runner.return_to_yaw_pivot()
+    assert s.commands == [('pickup', [0., 0., 50.], [0., 0., 17.])]
+    assert result['distance_mm'] == pytest.approx(np.sqrt(925.))
+    assert result['pivot_xyz'] == [0., 0., 50.]
+    assert runner.motion_in_flight is False
+
+
+def test_yaw_pivot_return_already_at_vision_pose_sends_no_command():
+    s = Scene()
+    runner = AlignmentRunner(s.context, s, lambda: None, clock=s.clock, pause=s.sleep)
+    result = runner.return_to_yaw_pivot()
+    assert result['already_there'] and result['distance_mm'] == 0.
+    assert not s.commands and s.stops == 0
+    assert not runner.motion_in_flight
+
+
+def test_yaw_pivot_return_refuses_large_distance_before_move():
+    s = Scene()
+    s.tcp[:] = [150., 0., 50.]
+    runner = AlignmentRunner(s.context, s, lambda: None, clock=s.clock, pause=s.sleep)
+    with pytest.raises(ValueError, match='100 mm single-move limit'):
+        runner.return_to_yaw_pivot()
+    assert not s.commands
+
+
+def test_worker_refusal_ends_wait_immediately_without_stop_or_retry(monkeypatch):
+    s = Scene(); s.point += [4., 0.]; s.board_angle += 5.
+    state = s.state
+    outcome = {}
+    s.state = lambda: {**state(), 'camera_motion': dict(outcome)}
+    def reject_at_worker(*args, **kwargs):
+        outcome.update(id=7, status='rejected', error='Target outside plane limits')
+        return {'accepted': True, 'motion_id': 7}
+    s.move_relative = reject_at_worker
+    with pytest.raises(ValueError, match='did not send the correction: Target outside plane limits'):
+        s.runner(monkeypatch).align()
+    assert s.stops == 0 and not s.commands
+    assert s.t < 1.
+
+
+@pytest.mark.parametrize('wrong_session', [False, True])
+def test_unrelated_rejection_does_not_suppress_stop(monkeypatch, wrong_session):
+    s = Scene(); s.point += [4., 0.]
+    state = s.state
+    queued = False
+    def uncertain_move(*args, **kwargs):
+        nonlocal queued
+        queued = True
+        return {'accepted': True, 'motion_id': 7}
+    def measured():
+        result = state()
+        if queued:
+            result.update(camera_motion=dict(id=7 if wrong_session else 6, status='rejected', error='Old failure'))
+            if wrong_session: result['token'] = 'another-session'
+        return result
+    s.state = measured
+    s.move_relative = uncertain_move
+    with pytest.raises(ValueError): s.runner(monkeypatch).align()
+    assert s.stops == 1
+
+
+def test_taught_offset_refuses_old_studio_before_motion(monkeypatch):
+    s = Scene()
+    original = s.state
+    s.state = lambda: dict(original(), camera_motion_capabilities=['coordinated_xy_yaw', 'motion_outcomes'])
+    with pytest.raises(ValueError, match='Restart FR3/Cartesian Studio'):
+        s.runner(monkeypatch).apply_pickup_offset(make_offset(s))
+    assert not s.commands and s.stops == 0

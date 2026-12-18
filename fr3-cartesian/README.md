@@ -172,7 +172,7 @@ Startup restoration does not connect or send controller commands. After you conn
 
 A saved orientation is displayed as a reference, not an active orientation lock. After TCP confirmation, lock the current orientation and confirm axes/limits before enabling motion. Simulator calibration cannot be applied to a real robot. A saved file cannot detect a moved fixture or replaced tool.
 
-The application focuses on TCP calibration, workpiece planes, on-screen teaching jogs and calibrated XYZ positioning. The joystick pendant is removed from the UI. Base-frame jogs have their own **TCP jog speed** slider and percentage field (1–10%, default 3%), independent of joint jog speed. Jog speeds and travel caps persist with the calibration session.
+The application focuses on TCP calibration, workpiece planes, on-screen teaching jogs and calibrated XYZ positioning. The joystick pendant is removed from the UI. Base-frame jogs have their own **TCP jog speed** slider and percentage field (1–100%, default 3%), independent of joint jog speed (1–10%). Base-jog acceleration follows the selected TCP speed, with a 10% minimum. Jog speeds and travel caps persist with the calibration session.
 
 ## Verification
 

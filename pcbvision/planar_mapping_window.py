@@ -712,7 +712,8 @@ class PlanarMappingWindow(QDialog):
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
             result = self.link.move_relative(state, 0., 0., dz,
-                                             expected_z_mm=current_z)
+                                             expected_z_mm=current_z,
+                                             coordinate_frame='workpiece')
             self.status.setText(result.get('message', 'Workpiece Z restore move accepted by FR3 Studio.'))
         except Exception as exc:
             QMessageBox.warning(self, 'Workpiece Z restore rejected', str(exc))

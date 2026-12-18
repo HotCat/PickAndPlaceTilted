@@ -544,23 +544,18 @@ class CameraWindow(QWidget):
         self.profile_save_button.clicked.connect(self._save_profile)
         self.profile_save_as_button.clicked.connect(self._save_profile_as)
         self.profile_combo.currentIndexChanged.connect(self._update_profile_buttons)
-        form.addRow(QLabel('Camera profile / 相机配置'))
-        form.addRow(self.profile_combo)
-        profile_buttons = QHBoxLayout()
-        for button in (self.profile_load_button, self.profile_save_button, self.profile_save_as_button):
-            profile_buttons.addWidget(button)
-        form.addRow(profile_buttons)
+        # Retain these objects for compatibility with older launcher/testing
+        # hooks, but do not show a second, camera-only profile workflow here.
+        # Operators manage all acquisition settings in the selected production
+        # profile above.
         self.profile_info = QLabel('Open a camera to save/load profiles / 打开相机后保存或加载配置')
         self.profile_info.setWordWrap(True)
         self.profile_info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.profile_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        form.addRow(self.profile_info)
-        # Camera-only parameter profiles are retained on disk for compatibility,
-        # but production operators use the single bundled profile above.
         for widget in (self.profile_combo, self.profile_load_button,
                        self.profile_save_button, self.profile_save_as_button,
                        self.profile_info):
-            form.setRowVisible(widget, False)
+            widget.hide()
         self.auto_exposure = QCheckBox("Auto exposure")
         self.auto_exposure.toggled.connect(self._auto_exposure_changed)
         form.addRow(self.auto_exposure)
@@ -1759,6 +1754,13 @@ class CameraWindow(QWidget):
             # Save only the last SDK-confirmed camera values in a production
             # profile, not the first-open capability snapshot.
             self._capabilities = parameters
+            if not result['error'] and self._active_production_profile:
+                try:
+                    self._production_store().update_camera_settings(
+                        self._active_production_profile, parameters, self._native_frame_size)
+                    self._message(f'Camera settings saved to production profile: {self._active_production_profile}')
+                except Exception as exc:
+                    self._message(f'Camera setting is live but production profile save failed: {exc}')
             # Never let an older SDK readback jump the handle back underneath
             # an ongoing drag or overwrite the next coalesced user edit.
             for key in result['requested']:

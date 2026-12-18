@@ -132,6 +132,24 @@ class ProductionProfileStore:
         data = self.load(name)
         return self.directory(name) / data['assets'][key]
 
+    def update_camera_settings(self, name, parameters, image_size):
+        """Persist live SDK readback in the selected production profile.
+
+        Exposure/gain/LUT edits are part of a production recipe, not a separate
+        per-camera profile. Update only the manifest's camera recipe so trained
+        CAD, intrinsics, anchors, SIFT and backtracking assets remain untouched.
+        """
+        data = self.load(name)
+        camera_store = self._camera_store(data['camera'])
+        updated = camera_store.build(name, parameters, image_size, overwrite=True)
+        # Preserve the production recipe's creation timestamp even if a legacy
+        # camera-only profile happens to use the same display name.
+        updated['created_at'] = data['camera_settings']['created_at']
+        data['camera_settings'] = updated
+        self.validate(data)
+        atomic_json(self.manifest_path(name), data)
+        return data
+
     def save(self, name, camera_identity, parameters, image_size, board_layer, sources,
              anchor_recipe, *, overwrite=False, backtracking=None):
         """Copy current validated setup into profile-local files and manifest."""
@@ -141,7 +159,11 @@ class ProductionProfileStore:
         if manifest.exists() and not overwrite:
             raise ValueError('Production profile already exists; select it and use Save')
         if backtracking is None and manifest.exists():
-            backtracking = self.load(name).get('backtracking')
+            existing_profile = self.load(name)
+            backtracking = existing_profile.get('backtracking')
+            pickup_offset = existing_profile.get('pickup_offset')
+        else:
+            pickup_offset = self.load(name).get('pickup_offset') if manifest.exists() else None
         target.mkdir(parents=True, exist_ok=True)
 
         camera_store = self._camera_store(camera_identity)
@@ -210,6 +232,8 @@ class ProductionProfileStore:
             # Geometry fingerprints are checked before teaching/alignment;
             # changed calibration keeps the record but requires reteaching.
             data['backtracking'] = backtracking
+        if pickup_offset is not None:
+            data['pickup_offset'] = pickup_offset
         self.validate(data, check_assets=False)
         atomic_json(manifest, data)
         self.validate(data)
@@ -222,9 +246,32 @@ class ProductionProfileStore:
         if template.get('schema') != 1 or not template.get('fingerprint'):
             raise ValueError('Invalid backtracking template')
         finite(template['center_px'], (2,))
-        finite(template['pickup_xyz'], (3,))
+        if template.get('workflow') == 'vision-first':
+            from .backtracking import template_identity
+            template_identity(template)
+            finite(template['capture_tcp_base'], (6,))
+        else:
+            finite(template['pickup_xyz'], (3,))
         finite(template['capture_xyz'], (3,))
+        if 'pickup_tcp_base' in template:
+            finite(template['pickup_tcp_base'], (6,))
         finite([template['angle_deg'], template['capture_yaw_deg'], template['capture_z_mm'],
                 template['scale_px_per_mm']], (4,))
         data['backtracking'] = template
+        # A new image target may be a different PCB placement even if the
+        # camera/robot calibration is identical. Never reuse its nozzle offset.
+        data.pop('pickup_offset', None)
         atomic_json(self.manifest_path(name), data)
+
+    def save_pickup_offset(self, name, offset):
+        """Store the reviewed workpiece-frame vision-to-pickup offset."""
+        from .backtracking import finite, validate_pickup_offset
+        data = self.load(name)
+        validate_pickup_offset(offset, data.get('backtracking'))
+        finite(offset['from_xyz'], (3,))
+        finite(offset['target_xyz'], (3,))
+        finite([offset['from_yaw_deg'], offset['target_yaw_deg'], offset['dx_mm'],
+                offset['dy_mm'], offset['dz_mm'], offset['yaw_delta_deg'], offset['capture_z_mm']], (7,))
+        data['pickup_offset'] = offset
+        atomic_json(self.manifest_path(name), data)
+        return data

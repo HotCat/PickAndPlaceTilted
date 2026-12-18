@@ -70,7 +70,7 @@ class RobotLinkServer(QObject):
                 self.respond(200, snapshot)
 
             def do_POST(self):
-                if self.path not in ('/v1/relative-move', '/v1/plane-move', '/v1/stop'):
+                if self.path not in ('/v1/relative-move', '/v1/plane-move', '/v1/pose-move', '/v1/stop'):
                     self.respond(404, {'error': 'unknown endpoint'})
                     return
                 try:

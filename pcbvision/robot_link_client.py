@@ -51,7 +51,8 @@ class RobotStudioLink:
         return state
 
     def move_relative(self, state, dx_mm, dy_mm, dz_mm=0., *, expected_z_mm=None,
-                      z_tolerance_mm=.5, yaw_delta_deg=0., require_capture_pose=False):
+                      z_tolerance_mm=.5, yaw_delta_deg=0., require_capture_pose=False,
+                      coordinate_frame=None, motion_kind=None):
         descriptor = self.descriptor()
         if state.get('token') is not None and descriptor['token'] != state['token']:
             raise RuntimeError('FR3 Studio session changed before sending correction')
@@ -59,7 +60,8 @@ class RobotStudioLink:
             plane_signature=state['plane_signature'], dx_mm=float(dx_mm), dy_mm=float(dy_mm),
             dz_mm=float(dz_mm), expected_z_mm=(None if expected_z_mm is None else float(expected_z_mm)),
             z_tolerance_mm=float(z_tolerance_mm), yaw_delta_deg=float(yaw_delta_deg),
-            expected_tcp=(state['tcp'] if require_capture_pose else None))).encode()
+            expected_tcp=(state['tcp'] if require_capture_pose else None),
+            coordinate_frame=coordinate_frame, motion_kind=motion_kind)).encode()
         request = urllib.request.Request(
             f"http://127.0.0.1:{int(descriptor['port'])}/v1/relative-move",
             data=request_data, headers={'Content-Type': 'application/json'}, method='POST')
@@ -77,16 +79,23 @@ class RobotStudioLink:
             raise RuntimeError(result.get('error', 'FR3 Studio rejected the move'))
         return result
 
-    def move_to_plane(self, state, target_xyz):
-        """Ask FR3 Studio to execute a reviewed absolute workpiece-plane target."""
+    def move_to_plane(self, state, target_xyz, target_rpy=None):
+        """Ask FR3 Studio for a reviewed absolute plane position or full TCP pose."""
         target_xyz = [float(value) for value in target_xyz]
         if len(target_xyz) != 3:
             raise ValueError('Plane target must contain X, Y and Z')
         descriptor = self.descriptor()
-        request_data = json.dumps(dict(token=descriptor['token'],
-            plane_signature=state['plane_signature'], target_plane_xyz=target_xyz)).encode()
+        payload = dict(token=descriptor['token'], plane_signature=state['plane_signature'],
+                       target_plane_xyz=target_xyz)
+        endpoint = '/v1/plane-move'
+        if target_rpy is not None:
+            if len(target_rpy) != 3:
+                raise ValueError('TCP orientation must contain Rx, Ry and Rz')
+            payload.update(target_rpy=[float(value) for value in target_rpy], expected_tcp=state.get('tcp'))
+            endpoint = '/v1/pose-move'
+        request_data = json.dumps(payload).encode()
         request = urllib.request.Request(
-            f"http://127.0.0.1:{int(descriptor['port'])}/v1/plane-move",
+            f"http://127.0.0.1:{int(descriptor['port'])}{endpoint}",
             data=request_data, headers={'Content-Type': 'application/json'}, method='POST')
         try:
             with urllib.request.urlopen(request, timeout=4.) as response:

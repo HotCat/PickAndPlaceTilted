@@ -48,6 +48,12 @@ def test_capture_pose_and_stop_requests_reach_the_authenticated_bridge(monkeypat
         state = link.state()
         assert link.move_relative(state, 1., 2., expected_z_mm=3., require_capture_pose=True)['accepted']
         assert received[-1]['expected_tcp'] == state['tcp']
+        assert link.move_relative(state, 28., 4., yaw_delta_deg=18., expected_z_mm=3.,
+                                  require_capture_pose=True, coordinate_frame='workpiece',
+                                  motion_kind='taught_nozzle_offset')['accepted']
+        assert received[-1]['motion_kind'] == 'taught_nozzle_offset'
+        assert received[-1]['yaw_delta_deg'] == 18.
+        assert received[-1]['expected_tcp'] == state['tcp']
         assert link.stop()['accepted']
         assert received[-1]['action'] == 'stop'
         wrong = Request(f"http://127.0.0.1:{server.port}/v1/stop",
@@ -58,6 +64,6 @@ def test_capture_pose_and_stop_requests_reach_the_authenticated_bridge(monkeypat
             assert getattr(exc, 'code', None) == 403
         else:
             raise AssertionError('Stop endpoint accepted an unauthenticated request')
-        assert len(received) == 2
+        assert len(received) == 3
     finally:
         server.close()

@@ -227,6 +227,15 @@ def test_production_save_button_does_not_pass_clicked_boolean_as_profile_name(pr
     save_handler.assert_called_once_with()
 
 
+def test_camera_parameter_controls_use_production_profile_actions_only(profile_window):
+    window, _camera = profile_window
+    assert window.production_profile_combo.isVisibleTo(window)
+    assert not window.profile_combo.isVisibleTo(window)
+    assert not window.profile_load_button.isVisibleTo(window)
+    assert not window.profile_save_button.isVisibleTo(window)
+    assert not window.profile_save_as_button.isVisibleTo(window)
+
+
 def test_manual_camera_open_activates_the_remembered_production_profile(profile_window, tmp_path):
     window, _camera = profile_window
 

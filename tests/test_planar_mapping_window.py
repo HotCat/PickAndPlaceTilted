@@ -1,6 +1,7 @@
 """UI regression checks for offline planar-profile loading."""
 import os
 from unittest.mock import patch
+import pytest
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
@@ -59,6 +60,32 @@ class TestPlanarWindowUi:
         finally:
             window.close()
             self.app.processEvents()
+
+    def test_restore_z_submits_a_workpiece_frame_relative_delta(self):
+        from types import SimpleNamespace
+        class Link:
+            def __init__(self):
+                self.request = None
+            def state(self):
+                return dict(motion_ready=True, plane_signature='plane',
+                            plane_xyz=[12., 34., -173.09], linear_travel_limit_mm=10.)
+            def move_relative(self, state, dx, dy, dz, **kwargs):
+                self.request = (dx, dy, dz, kwargs)
+                return {'message': 'accepted'}
+        link = Link()
+        window = PlanarMappingWindow(_Camera(), link=link)
+        try:
+            window.calibration = SimpleNamespace(calibration_z_mm=-165.50)
+            window.samples = [SimpleNamespace(plane_signature='plane', capture_kind='xy')]
+            window.move_cap.setValue(10.)
+            from PySide6.QtWidgets import QMessageBox
+            with patch('pcbvision.planar_mapping_window.QMessageBox.question', return_value=QMessageBox.Yes):
+                window.restore_workpiece_z()
+            dx, dy, dz, options = link.request
+            assert (dx, dy, dz) == (0., 0., pytest.approx(7.59))
+            assert options == {'expected_z_mm': -173.09, 'coordinate_frame': 'workpiece'}
+        finally:
+            window.close(); self.app.processEvents()
 
     def test_loading_and_saving_select_shared_mapping_without_robot_link(self, tmp_path, monkeypatch):
         from test_shared_calibration import make_calibration

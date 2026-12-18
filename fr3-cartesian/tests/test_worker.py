@@ -67,6 +67,14 @@ def test_simulated_plane_arrow_release_stops_short_of_target_and_can_move_again(
     assert p.from_base(state['tcp'][:3]) == pytest.approx(target)
 
 
+def test_cartesian_linear_move_accepts_speed_up_to_controller_maximum():
+    s, p = calibrated_session()
+    origin = p.from_base(s.read()['tcp'][:3])
+    target = [origin[0]+1, origin[1], origin[2]]
+    state = s.move(asdict(p), target, [180, 0, 0], [[-200, 200], [-200, 200], [-1, 200]], 100)
+    assert p.from_base(state['tcp'][:3]) == pytest.approx(target)
+
+
 def test_command_input_framing_token_isolation_and_eof_release():
     import json
     import os
@@ -132,12 +140,12 @@ def test_fairino_jog_refs_and_release_stop_refs_are_mapped():
     s.read = lambda: state
     s.start_jog(0, 2, 1, 1.5, 4)
     s.stop_jog(1)
-    s.start_jog(2, 3, 0, 12, 5)
+    s.start_jog(2, 3, 0, 12, 100)
     s.stop_jog(3)
     assert s.robot.calls == [
         ('start', (0, 2, 1, 1.5), {'vel':4, 'acc':10}),
         ('stop', 1),
-        ('start', (2, 3, 0, 12), {'vel':5, 'acc':10}),
+        ('start', (2, 3, 0, 12), {'vel':100, 'acc':100}),
         ('stop', 3),
     ]
 
@@ -609,3 +617,118 @@ def test_linear_motion_publishes_measured_feedback_for_camera_bridge():
     assert emitted and emitted[-1]['event'] == 'move_state'
     assert emitted[-1]['result']['tcp'] == result['tcp']
     assert emitted[-1]['result']['stopped'] is True
+
+
+def test_coordinated_camera_move_sends_one_pose_with_xy_and_yaw():
+    from fr3_cartesian.geometry import rotate_about_axis
+    session, plane, state, calls = fake_plane_move(0)
+    orientation = rotate_about_axis(state['tcp'][3:], np.asarray(plane.basis)[:, 2], 4.)
+    result = session.move(asdict(plane), [3., 4., 0.], orientation, [[-100, 100]]*3, 3,
+                          rotation_step=4., coordinated_planar=True)
+    assert len(calls) == 1
+    pose, _ = calls[0]
+    np.testing.assert_allclose(pose[:3], plane.to_base([3., 4., 0.]))
+    np.testing.assert_allclose(rotation(pose[3:]), rotation(orientation))
+    np.testing.assert_allclose(result['tcp'], pose)
+
+
+def test_reviewed_yaw_pivot_pose_allows_bounded_position_and_orientation_change():
+    session, plane, state, calls = fake_plane_move(0)
+    target = plane.from_base([300., 10., 200.])
+    orientation = [180., 0., 15.]
+    result = session.move(asdict(plane), target, orientation, [[-1000, 1000]]*3, 3,
+                          reviewed_pose=True)
+    assert len(calls) == 1
+    np.testing.assert_allclose(result['tcp'][:3], plane.to_base(target))
+    assert result['tcp'][3:] == orientation
+
+
+@pytest.mark.parametrize('distance,angle', [(101., 0.), (5., 20.1)])
+def test_reviewed_yaw_pivot_pose_rejects_outside_distance_or_orientation(distance, angle):
+    session, plane, state, calls = fake_plane_move(0)
+    target = plane.from_base([300.+distance, 0., 200.])
+    with pytest.raises(MoveRejected):
+        session.move(asdict(plane), target, [180., 0., angle], [[-1000, 1000]]*3, 3,
+                     reviewed_pose=True)
+    assert not calls
+
+
+@pytest.mark.parametrize('target,yaw,coordinated', [
+    ([3., 4., 1.], 4., True),  # changing capture Z
+    ([9., 9., 0.], 4., True),  # over the 10 mm camera cap
+    ([3., 4., 0.], 11., True), # over the 10 degree camera cap
+    ([3., 4., 0.], 4., False), # manual rotation remains in place
+    ([0., 0., 0.], 20.1, False), # manual rotation remains capped at 20 degrees
+])
+def test_invalid_coordinated_camera_move_sends_no_sdk_command(target, yaw, coordinated):
+    from fr3_cartesian.geometry import rotate_about_axis
+    session, plane, state, calls = fake_plane_move(0)
+    orientation = rotate_about_axis(state['tcp'][3:], np.asarray(plane.basis)[:, 2], yaw)
+    with pytest.raises(MoveRejected):
+        session.move(asdict(plane), target, orientation, [[-100, 100]]*3, 3,
+                     rotation_step=yaw, coordinated_planar=coordinated)
+    assert calls == []
+
+
+@pytest.mark.parametrize('yaw', [-20., 20.])
+def test_manual_rotation_accepts_twenty_degrees_without_translation(yaw):
+    from fr3_cartesian.geometry import rotate_about_axis
+    session, plane, state, calls = fake_plane_move(0)
+    current = list(state['tcp'])
+    target = plane.from_base(current[:3])
+    orientation = rotate_about_axis(current[3:], np.asarray(plane.basis)[:, 2], yaw)
+    result = session.move(asdict(plane), target, orientation, [[-100, 100]]*3, 3,
+                          rotation_step=abs(yaw))
+    assert len(calls) == 1
+    np.testing.assert_allclose(result['tcp'][:3], current[:3])
+    np.testing.assert_allclose(rotation(result['tcp'][3:]), rotation(orientation))
+
+
+@pytest.mark.parametrize('z_noise', [-.004, .004, .04])
+def test_coordinated_camera_move_accepts_stationary_feedback_noise(z_noise):
+    from fr3_cartesian.geometry import rotate_about_axis
+    session, plane, state, calls = fake_plane_move(0)
+    # The GUI formed a target at Z=0. The worker samples the servo again and
+    # sees a few micrometres of noise along the tilted plane's normal.
+    state['tcp'][:3] = plane.to_base([0., 0., z_noise])
+    orientation = rotate_about_axis(state['tcp'][3:], np.asarray(plane.basis)[:, 2], 4.)
+    session.move(asdict(plane), [3., 4., 0.], orientation, [[-100, 100]]*3, 3,
+                 rotation_step=4., coordinated_planar=True)
+    assert len(calls) == 1
+    # Keep the commanded capture Z; do not shift the target with noisy feedback.
+    np.testing.assert_allclose(plane.from_base(calls[0][0][:3]), [3., 4., 0.], atol=1e-10)
+
+
+def test_coordinated_camera_move_reports_z_drift_before_any_motion_write():
+    from fr3_cartesian.geometry import rotate_about_axis
+    session, plane, state, calls = fake_plane_move(0)
+    state['tcp'][:3] = plane.to_base([0., 0., .06])
+    orientation = rotate_about_axis(state['tcp'][3:], np.asarray(plane.basis)[:, 2], 4.)
+    with pytest.raises(MoveRejected, match='current 0.0600 mm, target 0.0000 mm'):
+        session.move(asdict(plane), [3., 4., 0.], orientation, [[-100, 100]]*3, 3,
+                     rotation_step=4., coordinated_planar=True)
+    assert not calls
+
+
+@pytest.mark.parametrize('xyz,yaw', [([28., 4., 0.], 18.), ([0., 0., 0.], -18.), ([28., 4., 0.], 0.)])
+def test_single_taught_nozzle_offset_reaches_worker_as_one_movel(xyz, yaw):
+    from fr3_cartesian.geometry import rotate_about_axis
+    session, plane, state, calls = fake_plane_move(0)
+    orientation = rotate_about_axis(state['tcp'][3:], np.asarray(plane.basis)[:, 2], yaw)
+    result = session.move(asdict(plane), xyz, orientation, [[-100, 100]]*3, 3,
+                          rotation_step=abs(yaw), coordinated_planar=True, reviewed_pose=True)
+    assert len(calls) == 1
+    np.testing.assert_allclose(result['tcp'][:3], plane.to_base(xyz))
+    np.testing.assert_allclose(rotation(result['tcp'][3:]), rotation(orientation))
+
+
+@pytest.mark.parametrize('xyz,yaw,bounds', [([101., 0., 0.], 0., 200.),
+    ([28., 4., 0.], 21., 200.), ([28., 4., 1.], 18., 200.), ([28., 4., 0.], 18., 20.)])
+def test_single_taught_offset_worker_keeps_distance_yaw_z_and_bounds_checks(xyz, yaw, bounds):
+    from fr3_cartesian.geometry import rotate_about_axis
+    session, plane, state, calls = fake_plane_move(0)
+    orientation = rotate_about_axis(state['tcp'][3:], np.asarray(plane.basis)[:, 2], yaw)
+    with pytest.raises(MoveRejected):
+        session.move(asdict(plane), xyz, orientation, [[-bounds, bounds]]*3, 3,
+                     rotation_step=abs(yaw), coordinated_planar=True, reviewed_pose=True)
+    assert not calls

@@ -12,6 +12,7 @@ import json
 import math
 import time
 import threading
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,19 @@ def rotation(degrees):
 
 def wrapped(degrees):
     return (float(degrees) + 180.) % 360. - 180.
+
+
+def rpy_matrix(rpy):
+    """Build a base-frame orientation matrix for Rx/Ry/Rz in degrees."""
+    rx, ry, rz = np.radians(finite(rpy, (3,)))
+    sx, cx, sy, cy, sz, cz = np.sin(rx), np.cos(rx), np.sin(ry), np.cos(ry), np.sin(rz), np.cos(rz)
+    return np.array([[cz*cy, cz*sy*sx-sz*cx, cz*sy*cx+sz*sx],
+                     [sz*cy, sz*sy*sx+cz*cx, sz*sy*cx-cz*sx], [-sy, cy*sx, cy*cx]])
+
+
+def orientation_error(current, target):
+    relative = rpy_matrix(current).T @ rpy_matrix(target)
+    return math.degrees(math.acos(float(np.clip((np.trace(relative)-1.)/2., -1., 1.))))
 
 
 def finite(value, shape):
@@ -48,14 +62,37 @@ def calibration_geometry(planar):
     return jacobian, basis, pivot
 
 
+def yaw_pivot_pose(planar):
+    """Return the absolute workpiece XYZ/base RPY of the first XY capture.
+
+    The calibration protocol takes all three yaw observations at the first
+    XY pose, so this sample is the defined pivot for the fitted yaw orbit.
+    """
+    samples = planar.get('samples', [])
+    if (len(samples) != 12 or not all(isinstance(sample, dict) for sample in samples) or
+            [sample.get('capture_kind') for sample in samples] != ['xy']*9 + ['yaw']*3 or
+            not planar.get('plane_signature')):
+        raise ValueError('Shared planar calibration is missing its first XY yaw-pivot capture')
+    first = samples[0]
+    xyz = np.r_[finite(first['robot_xy_mm'], (2,)), float(first['robot_z_mm'])]
+    rpy = finite(first['tcp_rpy_deg'], (3,))
+    if not np.isfinite(xyz).all():
+        raise ValueError('First XY yaw-pivot capture has invalid workpiece coordinates')
+    for sample in samples[9:]:
+        yaw_xyz = np.r_[finite(sample['robot_xy_mm'], (2,)), float(sample['robot_z_mm'])]
+        if np.linalg.norm(yaw_xyz-xyz) > .5:
+            raise ValueError('Saved yaw captures do not share the first XY capture as their pivot')
+    return xyz, rpy
+
+
 def correction(planar, target, observed, current_yaw):
-    """Return robot yaw then XY correction, accounting for the camera lever arm.
+    """Return a coordinated robot yaw/XY correction including the camera lever arm.
 
     A yaw d rotates image vectors by B R(d) B^-1 about the fitted TCP-axis
     projection c. Predict that shift of the observed PCB center first; use the
     image-to-plane Jacobian at the *new* robot yaw to calculate translation.
     Thus translation does not incorrectly rotate about the image/PCB center.
-    Execution re-images after yaw instead of trusting this prediction blindly.
+    Execution re-images after each coordinated move to verify the prediction.
     """
     j, b, pivot = calibration_geometry(planar)
     current = finite(observed['center_px'], (2,))
@@ -74,6 +111,20 @@ def correction(planar, target, observed, current_yaw):
     center_error = rotation(current_yaw - ref_yaw) @ j @ (desired - current)
     return dict(yaw_deg=yaw, xy_mm=xy.tolist(), center_error_mm=float(np.linalg.norm(center_error)),
                 angle_error_deg=abs(yaw))
+
+
+def translation_for_yaw(planar, target, observed, current_yaw, yaw_delta):
+    """Center the PCB at the yaw actually commanded, which may be travel-capped.
+
+    Using the full-angle translation with a partial rotation would move toward
+    the wrong XY target, especially when the camera is offset from the TCP.
+    Both components describe one final pose and are sent in one MoveL.
+    """
+    j, basis, pivot = calibration_geometry(planar)
+    predicted = pivot + basis @ rotation(yaw_delta) @ np.linalg.solve(
+        basis, finite(observed['center_px'], (2,)) - pivot)
+    return rotation(current_yaw + yaw_delta - planar['calibration']['reference_yaw_deg']) @ j @ (
+        finite(target['center_px'], (2,)) - predicted)
 
 
 def load_context(store, name, camera_identity, camera_parameters):
@@ -124,11 +175,78 @@ def load_context(store, name, camera_identity, camera_parameters):
                      anchors=recipe.get('probe_anchors'))
     fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True, allow_nan=False).encode()).hexdigest()
     return dict(name=name, planar=planar, board=board, reference=reference, recipe=recipe,
-                intrinsics=intrinsics, fingerprint=fingerprint, template=data.get('backtracking'))
+                intrinsics=intrinsics, fingerprint=fingerprint, template=data.get('backtracking'),
+                pickup_offset=data.get('pickup_offset'))
 
 
 def robot_pose(state):
     return finite(state['plane_xyz'], (3,)), plane_yaw_from_pose(state['tcp_rpy'], state['plane']['basis'])
+
+
+def template_identity(template):
+    """Bind the nozzle target to one successfully saved vision template."""
+    if (not isinstance(template, dict) or template.get('workflow') != 'vision-first' or
+            not isinstance(template.get('template_id'), str) or not template['template_id']):
+        raise ValueError('Use 4 → 1 → 2 to teach the initial vision template, then Record nozzle target')
+    return template['template_id']
+
+
+def validate_pickup_offset(offset, template):
+    """Reject legacy A/B offsets and stale or inconsistent absolute targets."""
+    template_id = template_identity(template)
+    if (not isinstance(offset, dict) or offset.get('schema') != 2 or
+            offset.get('template_id') != template_id or
+            offset.get('fingerprint') != template.get('fingerprint') or
+            offset.get('plane_signature') != template.get('plane_signature') or
+            offset.get('tool_signature') != template.get('tool_signature')):
+        raise ValueError('Record nozzle target for the current vision template; old A/B offsets cannot be used')
+    origin = finite(offset['from_xyz'], (3,))
+    target = finite(offset['target_xyz'], (3,))
+    delta = finite([offset['dx_mm'], offset['dy_mm'], offset['dz_mm']], (3,))
+    from_yaw, target_yaw, dyaw, z = finite(
+        [offset['from_yaw_deg'], offset['target_yaw_deg'], offset['yaw_delta_deg'],
+         offset['capture_z_mm']], (4,))
+    if (not np.allclose(origin, finite(template['capture_xyz'], (3,)), atol=1e-6, rtol=0) or
+            abs(wrapped(from_yaw-template['capture_yaw_deg'])) > 1e-6 or
+            abs(z-template['capture_z_mm']) > 1e-6 or
+            not np.allclose(delta, target-origin, atol=1e-6, rtol=0) or
+            abs(wrapped(dyaw-wrapped(target_yaw-from_yaw))) > 1e-6):
+        raise ValueError('Saved nozzle offset differs from target minus vision reference; record the target again')
+    if abs(origin[2]-z) > .5:
+        raise ValueError('Saved vision reference is outside calibrated vision Z')
+    # A taught camera-to-nozzle displacement is fixture geometry, not the
+    # ±20 mm search region for an unknown PCB. Bound its total XY length
+    # independently; execution still obeys every Studio per-move interlock.
+    distance = float(np.linalg.norm(delta[:2]))
+    if distance > 100.00001 or abs(dyaw) > 20.00001:
+        raise ValueError(f'Nozzle target not saved: offset XY {distance:.3f} mm '
+                         f'(ΔX {delta[0]:+.3f}, ΔY {delta[1]:+.3f}), yaw {dyaw:+.3f}° '
+                         'exceeds the taught-offset limit (100 mm total XY / ±20° yaw)')
+    return offset
+
+
+def build_pickup_offset(template, state, fingerprint, planar):
+    """Save target minus immutable vision capture, never the last button click.
+
+    Target Z can be the PCB surface height. It is retained for inspection only;
+    the separate Apply action executes XY/yaw at the current vision Z.
+    """
+    template_id = template_identity(template)
+    if template.get('fingerprint') != fingerprint:
+        raise ValueError('Production calibration changed; teach the vision template again')
+    xyz, yaw = validate_state(state, planar, capture_height=False, tool=template['tool_signature'])
+    origin = finite(template['capture_xyz'], (3,))
+    reference_yaw = float(template['capture_yaw_deg'])
+    delta = xyz-origin
+    offset = dict(schema=2, template_id=template_id, fingerprint=fingerprint,
+                  plane_signature=planar['plane_signature'], tool_signature=state['tool_signature'],
+                  capture_z_mm=float(planar['calibration']['calibration_z_mm']),
+                  from_xyz=origin.tolist(), from_yaw_deg=reference_yaw,
+                  target_xyz=xyz.tolist(), target_yaw_deg=float(yaw),
+                  target_tcp_base=finite(state['tcp'], (6,)).tolist(),
+                  dx_mm=float(delta[0]), dy_mm=float(delta[1]), dz_mm=float(delta[2]),
+                  yaw_delta_deg=wrapped(yaw-reference_yaw))
+    return validate_pickup_offset(offset, template)
 
 
 def validate_state(state, planar, *, capture_height=True, motion=False, token=None, tool=None):
@@ -193,37 +311,115 @@ class AlignmentRunner:
             raise ValueError('Robot moved during registration; discard this image result')
         return result, measured
 
-    def teach(self, pickup):
+    def record_vision_reference(self):
         state = self.state()
-        self.token = state['token']
-        self.tool = pickup['tool_signature']
-        validate_state(state, self.planar, token=pickup['token'], tool=self.tool)
         xyz, yaw = robot_pose(state)
-        if (np.linalg.norm(xyz[:2]-finite(pickup['xyz'], (3,))[:2]) > .2 or
-                abs(wrapped(yaw-pickup['yaw_deg'])) > .2):
-            raise ValueError('Lift only Z from the taught pickup: XY/yaw must stay within 0.2 mm / 0.2°')
+        pivot, rpy = yaw_pivot_pose(self.planar)
+        if np.linalg.norm(xyz-pivot) > .5 or orientation_error(state['tcp_rpy'], rpy) > .2:
+            raise ValueError('Use 4 Return to initial vision position before recording the vision reference')
+        return dict(xyz=xyz.tolist(), yaw_deg=yaw, tcp_base=list(state['tcp']),
+                    token=state['token'], tool_signature=state['tool_signature'],
+                    plane_signature=state['plane_signature'], fingerprint=self.context['fingerprint'])
+
+    def teach(self, reference):
+        if not reference or reference.get('fingerprint') != self.context['fingerprint']:
+            raise ValueError('Record initial vision position with button 1 before capturing the template')
+        self.token, self.tool = reference['token'], reference['tool_signature']
+        reference_xyz = finite(reference['xyz'], (3,))
+        def verify_pose(state):
+            xyz, yaw = validate_state(state, self.planar, token=self.token, tool=self.tool)
+            if (np.linalg.norm(xyz-reference_xyz) > .2 or
+                    orientation_error(state['tcp_rpy'], reference['tcp_base'][3:]) > .2):
+                raise ValueError('TCP moved from the recorded vision position; return with 4, then repeat 1 → 2')
+            return xyz, yaw
+        verify_pose(self.state())
         result, state = self.observe()
-        xyz, yaw = robot_pose(state)
-        if np.linalg.norm(xyz[:2]-np.asarray(pickup['xyz'])[:2]) > .2 or abs(wrapped(yaw-pickup['yaw_deg'])) > .2:
-            raise ValueError('XY/yaw changed after teaching pickup; teach again')
-        target = dict(schema=1, fingerprint=self.context['fingerprint'],
+        xyz, yaw = verify_pose(state)
+        # Every re-teach gets a new identity even at the same pose: the PCB may
+        # have moved, so an old nozzle target must never silently be reused.
+        target = dict(schema=1, workflow='vision-first', template_id=uuid.uuid4().hex,
+                      fingerprint=self.context['fingerprint'],
                       center_px=np.asarray(result['center_px']).tolist(), angle_deg=float(result['angle_deg']),
                       scale_px_per_mm=float(result['scale_px_per_mm']),
-                      pickup_xyz=pickup['xyz'], capture_xyz=xyz.tolist(), capture_yaw_deg=yaw,
+                      capture_xyz=xyz.tolist(), capture_yaw_deg=yaw,
+                      capture_tcp_base=list(state['tcp']),
                       tool_signature=self.tool, plane_signature=self.planar['plane_signature'],
                       capture_z_mm=self.planar['calibration']['calibration_z_mm'],
                       xy_tolerance_mm=self.xy_tolerance, yaw_tolerance_deg=self.yaw_tolerance)
         if 'matrix' in result:
-            # Store the exact verified CAD transform for the live target overlay.
             target['matrix'] = np.asarray(result['matrix']).tolist()
         return target, result
 
-    def wait_move(self, before, target_xyz, target_yaw):
+    def apply_pickup_offset(self, offset):
+        """Apply the taught camera-to-pickup transform at the current vision pose."""
+        validate_pickup_offset(offset, self.context.get('template'))
+        if offset['fingerprint'] != self.context['fingerprint']:
+            raise ValueError('Teach a nozzle target for the current production calibration first')
+        state = self.state(motion=True)
+        self.token, self.tool = state['token'], offset.get('tool_signature')
+        xyz, yaw = validate_state(state, self.planar, motion=True, tool=self.tool)
+        if offset.get('plane_signature') != self.planar['plane_signature']:
+            raise ValueError('Pickup offset belongs to a different workpiece plane')
+        capture_z = float(self.planar['calibration']['calibration_z_mm'])
+        saved_z = finite([offset.get('capture_z_mm')], (1,))[0]
+        if abs(saved_z-capture_z) > .01:
+            raise ValueError('Pickup offset vision Z differs from the current planar calibration')
+        from_yaw, yaw_delta = finite(
+            [offset['from_yaw_deg'], offset['yaw_delta_deg']], (2,))
+        delta = finite([offset['dx_mm'], offset['dy_mm']], (2,))
+        # Apply the camera-to-nozzle transform relative to the aligned pose.
+        # The stored absolute surface Z is intentionally excluded: this action
+        # moves XY/yaw only, preserving the live, verified vision height.
+        # Compute the final XY/yaw target once for one controller-interpolated MoveL.
+        delta = rotation(wrapped(yaw-from_yaw)) @ delta
+        target_xyz = xyz + np.r_[delta, 0.]
+        target_yaw = yaw + yaw_delta
+        # A valid nozzle target can share the reference XY/yaw (e.g. only its
+        # surface Z differs). This is not a controller motion: do not send a
+        # sub-minimum MoveL or enter the ambiguous-command STOP path.
+        if np.linalg.norm(delta) < .05 and abs(yaw_delta) <= 1e-4:
+            return dict(xyz=xyz.tolist(), yaw_deg=yaw, target_xyz=target_xyz.tolist(),
+                        target_yaw_deg=float(target_yaw), steps=0, capture_z_mm=capture_z,
+                        held_z_mm=float(xyz[2]), applied_xy_mm=[0., 0.], skipped=True,
+                        offset_distance_mm=float(np.linalg.norm(delta)),
+                        offset_yaw_deg=float(yaw_delta))
+        capabilities = state.get('camera_motion_capabilities') or []
+        if not {'single_nozzle_offset', 'motion_outcomes'}.issubset(capabilities):
+            raise ValueError('Restart FR3/Cartesian Studio for single-move nozzle offsets, then reconnect')
+        held_z = float(xyz[2])
+        try:
+            self.check_cancel()
+            self.motion_in_flight = True
+            response = self.link.move_relative(
+                state, *delta, expected_z_mm=capture_z, z_tolerance_mm=.5,
+                yaw_delta_deg=yaw_delta, require_capture_pose=True,
+                coordinate_frame='workpiece', motion_kind='taught_nozzle_offset')
+            self.wait_move(state, target_xyz, target_yaw, response.get('motion_id'))
+            xyz, yaw = robot_pose(self.state(motion=True))
+            return dict(xyz=xyz.tolist(), yaw_deg=yaw, target_xyz=target_xyz.tolist(),
+                        target_yaw_deg=float(target_yaw), steps=1, capture_z_mm=capture_z,
+                        held_z_mm=held_z, applied_xy_mm=delta.tolist())
+        except Exception as exc:
+            if self.motion_in_flight:
+                try:
+                    self.link.stop()
+                except Exception as stop_error:
+                    raise RuntimeError(f'{exc}; STOP request failed: {stop_error}. Use the physical stop.') from exc
+            raise
+
+    def wait_move(self, before, target_xyz, target_yaw, motion_id=None):
         deadline, stable, previous_feedback = self.clock()+45., 0, before['feedback_time']
         while self.clock() < deadline:
             self.check_cancel()
             self.pause(.15)
             state = self.link.state()
+            # Only a matching command in the same Studio session can prove
+            # that no motion was sent. Stale outcomes must never suppress stop.
+            outcome = state.get('camera_motion') or {}
+            if (state.get('token') == self.token and motion_id is not None
+                    and outcome.get('id') == motion_id and outcome.get('status') == 'rejected'):
+                self.motion_in_flight = False
+                raise ValueError('FR3 Studio did not send the correction: ' + outcome.get('error', 'Move rejected'))
             if (state.get('token') != self.token or not state.get('fresh') or not state.get('safe') or
                     state.get('plane_signature') != self.planar['plane_signature'] or
                     state.get('tool_signature') != self.tool):
@@ -246,6 +442,14 @@ class AlignmentRunner:
         template = self.context['template']
         if not template or template.get('schema') != 1 or template.get('fingerprint') != self.context['fingerprint']:
             raise ValueError('Teach a backtracking template for the saved production calibration first')
+        # Python modules already loaded by Studio do not update when files on
+        # disk change. Detect an older bridge before capture or dispatch, when
+        # no move is in flight and no software stop needs to be requested.
+        capabilities = self.link.state().get('camera_motion_capabilities') or []
+        if not {'coordinated_xy_yaw', 'motion_outcomes'}.issubset(capabilities):
+            raise ValueError('Restart FR3/Cartesian Studio to load coordinated XY/yaw support, '
+                             'then reconnect and enable Cartesian motion. / '
+                             '请重启 FR3/Cartesian Studio 以加载 XY/偏航同步运动功能，然后重新连接并启用笛卡尔运动。')
         state = self.state(motion=True)
         self.token, self.tool = state['token'], template['tool_signature']
         start_xyz, start_yaw = validate_state(state, self.planar, motion=True, tool=self.tool)
@@ -278,20 +482,15 @@ class AlignmentRunner:
                 now_xyz, now_yaw = robot_pose(state)
                 if np.linalg.norm(now_xyz-xyz) > .05 or abs(wrapped(now_yaw-yaw)) > .1:
                     raise ValueError('Robot moved after capture; start alignment again')
-                move_yaw, move_xy = 0., np.zeros(2)
+                move_yaw = 0.
                 if abs(angle) > self.yaw_tolerance:
                     cap = min(10., float(state['rotation_travel_limit_deg']))
                     if cap < .1: raise ValueError('Increase the shared rotation travel limit in FR3 Studio')
                     move_yaw = float(np.clip(angle, -cap, cap))
-                else:
-                    # At accepted yaw, center the currently observed image;
-                    # don't apply the small residual yaw prediction a second time.
-                    j, _, _ = calibration_geometry(self.planar)
-                    xy = rotation(yaw-self.planar['calibration']['reference_yaw_deg']) @ j @ (
-                        np.asarray(template['center_px'])-result['center_px'])
-                    cap = min(10., float(state['linear_travel_limit_mm']))
-                    if cap < .05: raise ValueError('Increase the shared linear travel limit in FR3 Studio')
-                    move_xy = xy * min(1., cap / max(np.linalg.norm(xy), 1e-9))
+                xy = translation_for_yaw(self.planar, template, result, yaw, move_yaw)
+                cap = min(10., float(state['linear_travel_limit_mm']))
+                if cap < .05: raise ValueError('Increase the shared linear travel limit in FR3 Studio')
+                move_xy = xy * min(1., cap / max(np.linalg.norm(xy), 1e-9))
                 target_xyz = xyz + np.r_[move_xy, 0.]
                 target_yaw = yaw + move_yaw
                 if (np.max(np.abs(target_xyz[:2]-start_xyz[:2])) > 20.00001 or
@@ -301,13 +500,82 @@ class AlignmentRunner:
                 # HTTP timeout is ambiguous: the robot may have accepted the
                 # command. Never retry it; request a stop on any in-flight error.
                 self.motion_in_flight = True
-                self.link.move_relative(state, *move_xy, expected_z_mm=template['capture_z_mm'],
-                                        z_tolerance_mm=.5, yaw_delta_deg=move_yaw, require_capture_pose=True)
-                self.wait_move(state, target_xyz, target_yaw)
+                response = self.link.move_relative(state, *move_xy, expected_z_mm=template['capture_z_mm'],
+                                                   z_tolerance_mm=.5, yaw_delta_deg=move_yaw, require_capture_pose=True)
+                self.wait_move(state, target_xyz, target_yaw, response.get('motion_id'))
         except Exception as exc:
             if self.motion_in_flight:
                 try:
                     self.link.stop()
                 except Exception as stop_error:
                     raise RuntimeError(f'{exc}; STOP request failed: {stop_error}. Use the physical stop.') from exc
+            raise
+
+    def return_to_yaw_pivot(self):
+        """Return to the exact first planar XY capture, the calibrated yaw pivot."""
+        capabilities = self.link.state().get('camera_motion_capabilities') or []
+        if 'planar_yaw_pivot_return' not in capabilities:
+            raise ValueError('Restart FR3/Cartesian Studio to load reviewed yaw-pivot return support, then reconnect')
+        target_xyz, target_rpy = yaw_pivot_pose(self.planar)
+        state = self.link.state()
+        self.token, self.tool = state.get('token'), state.get('tool_signature')
+        validate_state(state, self.planar, capture_height=False, motion=True, tool=self.tool)
+        before_xyz = finite(state['plane_xyz'], (3,))
+        if np.linalg.norm(before_xyz-target_xyz) > 100.:
+            raise ValueError('First planar XY capture is over the 100 mm single-move limit; jog closer before returning')
+        target_yaw = plane_yaw_from_pose(target_rpy, state['plane']['basis'])
+        target_base_xyz = np.asarray(state['plane']['origin']) + np.asarray(state['plane']['basis']) @ target_xyz
+        # Setup often starts at this exact capture pose. Do not send a zero
+        # distance command that Studio correctly rejects below its move minimum.
+        if (np.linalg.norm(before_xyz-target_xyz) < .05 and
+                np.linalg.norm(finite(state['tcp'], (6,))[:3]-target_base_xyz) < .05 and
+                orientation_error(state['tcp_rpy'], target_rpy) <= .15):
+            self.check_cancel()
+            return dict(pivot_xyz=target_xyz.tolist(), tcp_base=[*target_base_xyz, *target_rpy],
+                        distance_mm=0., already_there=True)
+        deadline, stable, previous_feedback = self.clock()+45., 0, state['feedback_time']
+        try:
+            self.check_cancel()
+            self.motion_in_flight = True
+            response = self.link.move_to_plane(state, target_xyz.tolist(), target_rpy.tolist())
+            while self.clock() < deadline:
+                self.check_cancel()
+                self.pause(.15)
+                current = self.link.state()
+                outcome = current.get('camera_motion') or {}
+                motion_id = response.get('motion_id')
+                if (current.get('token') == self.token and motion_id is not None
+                        and outcome.get('id') == motion_id and outcome.get('status') == 'rejected'):
+                    self.motion_in_flight = False
+                    raise ValueError('FR3 Studio did not send the yaw-pivot return: ' + outcome.get('error', 'Move rejected'))
+                # Studio intentionally reports motion_ready=False while its
+                # single-flight MoveL is active. Continue monitoring safety,
+                # freshness and calibration without treating that expected
+                # busy state as an interlock failure.
+                if (current.get('token') != self.token or not current.get('fresh') or
+                        not current.get('safe') or not current.get('real_robot') or
+                        current.get('plane_signature') != self.planar['plane_signature'] or
+                        current.get('tool_signature') != self.tool or
+                        current.get('feedback_time') is None):
+                    raise ValueError('Robot feedback/session/calibration changed during yaw-pivot return')
+                xyz = finite(current['plane_xyz'], (3,))
+                tcp = finite(current['tcp'], (6,))
+                arrived = (np.linalg.norm(xyz-target_xyz) <= .1 and
+                           np.linalg.norm(tcp[:3]-target_base_xyz) <= .1 and
+                           orientation_error(tcp[3:], target_rpy) <= .15 and
+                           abs(wrapped(robot_pose(current)[1]-target_yaw)) <= .15)
+                if current['feedback_time'] != previous_feedback:
+                    stable = stable+1 if current.get('controller_stopped') and arrived else 0
+                    previous_feedback = current['feedback_time']
+                if stable >= 3:
+                    self.motion_in_flight = False
+                    return dict(pivot_xyz=target_xyz.tolist(), tcp_base=[*target_base_xyz, *target_rpy],
+                                distance_mm=float(np.linalg.norm(before_xyz-target_xyz)))
+            raise ValueError('Yaw-pivot return did not reach its target within 45 seconds')
+        except Exception:
+            if self.motion_in_flight:
+                try:
+                    self.link.stop()
+                except Exception as stop_error:
+                    raise RuntimeError(f'Yaw-pivot return failed; STOP request failed: {stop_error}. Use the physical stop.') from stop_error
             raise

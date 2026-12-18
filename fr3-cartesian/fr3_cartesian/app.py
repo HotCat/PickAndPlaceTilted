@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from .client import RobotClient
-from .geometry import (Plane, calibrate_pivot, checked_target, check_current_plane_position,
+from .geometry import (Plane, calibrate_pivot, checked_target, check_current_plane_position, rotation,
                        checked_sequence_target, check_pick_point, perpendicular_tool_orientation,
                        rotate_about_axis)
 from .i18n import LANGUAGES, translate
@@ -93,6 +93,9 @@ class MainWindow(QMainWindow):
         self.saved_orientation = None
         self.orientation_alignment_pending = False
         self.rotation_jog_pending = False
+        self.camera_motion = None
+        self.camera_motion_counter = 0
+        self.yaw_pivot_return_pending = False
         self.capture_kind = None
         self.demo_pending = None
         self.repeat_direction = None
@@ -413,18 +416,18 @@ class MainWindow(QMainWindow):
         box.addWidget(self.paragraph('Hold an axis button to jog in the robot base frame. Release stops; travel limits cap each jog.'))
         form = QFormLayout()
         self.base_linear_limit = number(.1, 50, 5, 1, ' mm')
-        self.base_rotation_limit = number(.1, 10, 1, 1, ' °')
+        self.base_rotation_limit = number(.1, 20, 1, 1, ' °')
         form.addRow(self.label('Linear travel limit'), self.base_linear_limit)
         form.addRow(self.label('Rotation travel limit'), self.base_rotation_limit)
         box.addLayout(form)
         speed_row = QHBoxLayout()
         speed_row.addWidget(self.label('TCP jog speed'))
         self.base_jog_speed = QSpinBox()
-        self.base_jog_speed.setRange(1, 10)
+        self.base_jog_speed.setRange(1, 100)
         self.base_jog_speed.setValue(3)
         self.base_jog_speed.setSuffix(' %')
         self.base_jog_speed_slider = QSlider(Qt.Horizontal)
-        self.base_jog_speed_slider.setRange(1, 10)
+        self.base_jog_speed_slider.setRange(1, 100)
         self.base_jog_speed_slider.setValue(3)
         self.base_jog_speed.valueChanged.connect(self.base_jog_speed_slider.setValue)
         self.base_jog_speed_slider.valueChanged.connect(self.base_jog_speed.setValue)
@@ -627,11 +630,12 @@ class MainWindow(QMainWindow):
         box.addWidget(self.paragraph('Check this before switching to Planar camera calibration. Studio will keep Cartesian motion enabled while unfocused only for its tokenized local camera link; held jogs still stop on focus loss, and every camera move must be explicitly confirmed and pass the same plane and travel checks.'))
         row = QHBoxLayout()
         self.step = number(.1, 10, 1, 2, ' mm')
-        self.speed = number(.5, 10, 3, 1, ' %')
+        self.speed = number(3, 100, 3, 1, ' %')
+        self.speed.setToolTip(self.tr('Speed percentage for workpiece-plane XYZ jogs and absolute moves. Independent from Base Frame Cartesian Jog → TCP jog speed.'))
         self.hold = self.checkbox('Hold arrows to repeat 1 mm steps')
         row.addWidget(self.label('Step'))
         row.addWidget(self.step)
-        row.addWidget(self.label('Speed'))
+        row.addWidget(self.label('Workpiece TCP speed'))
         row.addWidget(self.speed)
         row.addWidget(self.hold)
         box.addLayout(row)
@@ -1076,6 +1080,7 @@ class MainWindow(QMainWindow):
 
     def failure(self, text):
         was_connected = self.connected
+        self.yaw_pivot_return_pending = False
         self.orientation_alignment_pending = False
         self.rotation_jog_pending = False
         self.task_running = False
@@ -1094,6 +1099,13 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def move_rejected(self, message):
+        self.yaw_pivot_return_pending = False
+        if self.camera_motion and self.camera_motion['status'] == 'pending':
+            # MoveRejected is only emitted before the worker calls a motion
+            # SDK method. Publish this definite outcome instead of leaving the
+            # camera to wait for a target that will never be reached.
+            self.camera_motion = dict(self.camera_motion, status='rejected',
+                                      error=message.english() if isinstance(message, Message) else str(message))
         self.orientation_alignment_pending = False
         self.rotation_jog_pending = False
         self.task_running = False
@@ -1197,6 +1209,8 @@ class MainWindow(QMainWindow):
             kind, self.demo_pending = self.demo_pending, None
             self.capture(kind)
         elif method in ('move', 'move_blended_route'):
+            if method == 'move' and self.camera_motion and self.camera_motion['status'] == 'pending':
+                self.camera_motion = dict(self.camera_motion, status='completed')
             if method == 'move' and self.orientation_alignment_pending:
                 self.orientation_alignment_pending = False
                 self.orientation = list(state['tcp'][3:])
@@ -1209,6 +1223,12 @@ class MainWindow(QMainWindow):
                 self.saved_orientation = list(self.orientation)
                 self.orientation_label.setText(' / '.join(f'{value:.2f}°' for value in self.orientation))
                 self.log('Rotational jog completed')
+            elif method == 'move' and self.yaw_pivot_return_pending:
+                self.yaw_pivot_return_pending = False
+                self.orientation = list(state['tcp'][3:])
+                self.saved_orientation = list(self.orientation)
+                self.orientation_label.setText(' / '.join(f'{v:.2f}°' for v in self.orientation))
+                self.log('Returned to first planar XY yaw pivot; orientation lock updated from feedback.')
             else:
                 self.log('Plane jog stopped on release' if method == 'move' and state.get('plane_jog_stopped') else
                          'Blended transit completed' if method == 'move_blended_route' else 'Linear move completed')
@@ -1260,6 +1280,9 @@ class MainWindow(QMainWindow):
             plane is not None and plane.reference == 'robot_base' and not self.client.busy)
         camera_focus_authorized = bool(self.isActiveWindow() or self.camera_unfocused_motion.isChecked())
         return dict(protocol=1, available=controller_ready, capture_ready=controller_ready,
+            camera_motion_capabilities=['coordinated_xy_yaw', 'motion_outcomes', 'planar_yaw_pivot_return',
+                                        'single_nozzle_offset'],
+            camera_motion=dict(self.camera_motion) if self.camera_motion else None,
             motion_ready=bool(controller_ready and self.arm.isChecked() and self.axes_verified.isChecked()
                               and camera_focus_authorized),
             real_robot=real, fresh=fresh, safe=safe,
@@ -1313,10 +1336,27 @@ class MainWindow(QMainWindow):
                     raise ValueError(f'Yaw pivot target distance {distance:.2f} mm is outside the single-move limit (0.05–100 mm); reposition closer and retry')
                 plane = self.current_plane()
                 target = plane.to_base(target_plane) if self.motion_frame.currentIndex() == 1 else target_plane
-                if not self.send_move(target, jog=False):
-                    raise ValueError('FR3 Studio did not accept the yaw-pivot move; check plane bounds and whether another command is running')
-                future.set_result(dict(accepted=True, message='Move to first XY capture accepted by FR3 Studio',
-                                       target_plane_xyz=target_plane))
+                target_rpy = request.get('target_rpy')
+                if target_rpy is not None:
+                    target_rpy = [float(value) for value in target_rpy]
+                    if len(target_rpy) != 3 or not all(map(math.isfinite, target_rpy)):
+                        raise ValueError('Pickup TCP orientation must contain three finite angles')
+                    delta_rotation = rotation(snapshot['tcp'][3:]).T @ rotation(target_rpy)
+                    angle = math.degrees(math.acos(float(np.clip((np.trace(delta_rotation)-1.)/2., -1., 1.))))
+                    if angle > 20.:
+                        raise ValueError('Reviewed yaw-pivot return orientation change exceeds 20 degrees')
+                    if not self.send_move(target, jog=False, orientation=target_rpy, reviewed_pose=True):
+                        raise ValueError('FR3 Studio did not accept the reviewed pickup TCP target')
+                    self.yaw_pivot_return_pending = True
+                    self.orientation = list(target_rpy)
+                    self.saved_orientation = list(target_rpy)
+                    self.accept_camera_motion(future, message='Reviewed pickup TCP pose accepted by FR3 Studio',
+                                              target_plane_xyz=target_plane, target_rpy=target_rpy)
+                else:
+                    if not self.send_move(target, jog=False):
+                        raise ValueError('FR3 Studio did not accept the yaw-pivot move; check plane bounds and whether another command is running')
+                    self.accept_camera_motion(future, message='Move to first XY capture accepted by FR3 Studio',
+                                              target_plane_xyz=target_plane)
                 return
             dx, dy, dz = (float(request.get(key, 0.)) for key in ('dx_mm', 'dy_mm', 'dz_mm'))
             if not all(map(math.isfinite, (dx, dy, dz))):
@@ -1325,13 +1365,21 @@ class MainWindow(QMainWindow):
             yaw_delta = float(request.get('yaw_delta_deg', 0.))
             if not math.isfinite(yaw_delta):
                 raise ValueError('Camera yaw correction must be finite')
-            # Camera verification is intentionally a small commissioning jog,
-            # even when the shared manual-jog limit is configured higher.
-            cap = min(self.base_linear_limit.value(), 10.)
-            if abs(yaw_delta) <= 1e-4 and (distance < .05 or distance > cap):
+            kind = request.get('motion_kind')
+            if kind not in (None, 'taught_nozzle_offset'):
+                raise ValueError('Unknown camera motion kind')
+            taught_offset = kind == 'taught_nozzle_offset'
+            if taught_offset and (request.get('expected_tcp') is None or
+                                 request.get('expected_z_mm') is None or
+                                 request.get('coordinate_frame') != 'workpiece' or abs(dz) > 1e-9):
+                raise ValueError('Taught nozzle offset requires a captured TCP, vision Z and workpiece XY/yaw only')
+            # Reviewed fixture geometry uses one absolute-size MoveL; iterative
+            # image corrections retain their small shared commissioning limits.
+            cap = 100. if taught_offset else min(self.base_linear_limit.value(), 10.)
+            if distance > cap + 1e-9 or (abs(yaw_delta) <= 1e-4 and distance < .05):
                 raise ValueError(f'Camera correction {distance:.2f} mm is outside the per-move limit (0.05–{cap:.1f} mm)')
-            if abs(yaw_delta) > 1e-4 and distance > .01:
-                raise ValueError('A camera yaw-only request cannot also contain a linear translation')
+            if abs(yaw_delta) > 1e-4 and abs(dz) > .001:
+                raise ValueError('Coordinated camera XY/yaw motion must keep workpiece Z fixed')
             plane = self.current_plane()
             current = snapshot['plane_xyz']
             expected_z = request.get('expected_z_mm')
@@ -1339,18 +1387,34 @@ class MainWindow(QMainWindow):
                 expected_z, z_tolerance = float(expected_z), float(request.get('z_tolerance_mm', .5))
                 if not math.isfinite(expected_z) or not math.isfinite(z_tolerance) or not .1 <= z_tolerance <= 5.:
                     raise ValueError('Invalid workpiece Z interlock parameters')
+                if taught_offset and z_tolerance > .5:
+                    raise ValueError('Taught nozzle offset vision Z tolerance must not exceed 0.5 mm')
                 if abs(current[2]-expected_z) > z_tolerance:
                     raise ValueError(f'Current workpiece Z {current[2]:.2f} mm differs from requested calibration Z {expected_z:.2f} mm (tolerance {z_tolerance:.2f} mm)')
-            yaw_limit = min(10., float(self.base_rotation_limit.value()))
+            yaw_limit = 20. if taught_offset else min(10., float(self.base_rotation_limit.value()))
             if abs(yaw_delta) > yaw_limit:
                 raise ValueError(f'Camera yaw correction must stay within the configured ±{yaw_limit:.1f}° rotation limit')
-            if abs(yaw_delta) > 1e-4:
+            plane_target = [current[0]+dx, current[1]+dy, current[2]+dz]
+            coordinate_frame = request.get('coordinate_frame')
+            if coordinate_frame not in (None, 'workpiece', 'base'):
+                raise ValueError('Unknown camera-move coordinate frame')
+            # Relative camera vectors are expressed in calibrated workpiece
+            # axes. send_move() accepts targets in the currently selected UI
+            # frame and converts them back to the workpiece plane for checks and
+            # worker dispatch, so encode this target for that UI frame here.
+            target = (plane.to_base(plane_target) if self.motion_frame.currentIndex() == 1
+                      else plane_target)
+            if abs(yaw_delta) > 1e-4 or taught_offset:
                 # Plane stores its axes in columns; row 2 only coincides with
                 # the normal for an untilted plane.
                 orientation = rotate_about_axis(snapshot['tcp_rpy'], np.asarray(plane.basis)[:, 2], yaw_delta)
-                move_target = current if self.motion_frame.currentIndex() == 0 else plane.to_base(current)
-                if not self.send_move(move_target, jog=False, orientation=orientation, rotation_step=abs(yaw_delta)):
-                    raise ValueError('FR3 Studio did not accept the bounded yaw correction')
+                # One MoveL target carries both translation and orientation;
+                # the controller interpolates them in the same motion command.
+                move_options = dict(rotation_step=abs(yaw_delta), coordinated_planar=True)
+                if taught_offset:
+                    move_options['reviewed_pose'] = True
+                if not self.send_move(target, jog=False, orientation=orientation, **move_options):
+                    raise ValueError('FR3 Studio did not accept the bounded XY/yaw correction')
                 # send_move() queues an asynchronous robot command. The camera
                 # bridge can request the next pixel-centering translation as
                 # soon as this request is accepted, so keep the commanded
@@ -1365,17 +1429,25 @@ class MainWindow(QMainWindow):
                 self.orientation = list(orientation)
                 self.saved_orientation = list(orientation)
                 self.rotation_jog_pending = True
-                future.set_result(dict(accepted=True, message='Bounded camera yaw move accepted by FR3 Studio',
-                                       target_plane_xyz=current, yaw_delta_deg=yaw_delta))
+                self.accept_camera_motion(future, message='Coordinated camera XY/yaw move accepted by FR3 Studio',
+                                          target_plane_xyz=plane_target, yaw_delta_deg=yaw_delta)
                 return
-            plane_target = [current[0]+dx, current[1]+dy, current[2]+dz]
-            target = plane.to_base(plane_target) if self.motion_frame.currentIndex() == 1 else plane_target
             if not self.send_move(target, jog=False):
                 raise ValueError('FR3 Studio did not accept the move; check that no other command is running')
-            future.set_result(dict(accepted=True, message='Bounded move accepted by FR3 Studio', target_plane_xyz=plane_target))
+            self.accept_camera_motion(future, message='Bounded move accepted by FR3 Studio', target_plane_xyz=plane_target)
         except Exception as exc:
             if not future.done():
                 future.set_result(dict(accepted=False, error=str(exc)))
+
+    def accept_camera_motion(self, future, **details):
+        """Acknowledge queueing with an ID; the worker publishes the actual outcome."""
+        self.camera_motion_counter += 1
+        self.camera_motion = dict(id=self.camera_motion_counter, status='pending')
+        # Publish before returning the HTTP response so the first status poll
+        # sees this command rather than the previous command's terminal result.
+        if self.robot_link is not None:
+            self.robot_link.publish(self.robot_link_snapshot())
+        future.set_result(dict(accepted=True, motion_id=self.camera_motion_counter, **details))
 
     def poll(self):
         if self.connected and not self.client.busy and not self.repeat_direction:
@@ -1494,8 +1566,11 @@ class MainWindow(QMainWindow):
             # Leave pressed arrows enabled during an in-flight increment so release is delivered.
             if not (b.isDown() and self.connected and self.arm.isChecked()):
                 b.setEnabled(enabled)
-        for w in (self.plane_combo, self.motion_frame, self.step, self.speed, self.hold, self.slot, self.physical_id, self.load_number):
+        for w in (self.plane_combo, self.motion_frame, self.step, self.hold, self.slot, self.physical_id, self.load_number):
             w.setEnabled(not self.arm.isChecked() and not self.client.busy)
+        # Operators may adjust the workpiece-frame MoveL speed while motion is
+        # armed; each command captures its percentage at dispatch time.
+        self.speed.setEnabled(not self.client.busy)
         for w in (self.joint_limit, self.base_linear_limit, self.base_rotation_limit):
             w.setEnabled(not self.client.busy and self.active_jog is None)
         for w in (self.jog_speed, self.jog_speed_slider, self.base_jog_speed, self.base_jog_speed_slider):
@@ -1960,7 +2035,7 @@ class MainWindow(QMainWindow):
         self.send_move([w.value() for w in self.targets])
 
     def send_move(self, target, speed=None, jog=False, orientation=None, sequence=None,
-                  rotation_step=0):
+                  rotation_step=0, coordinated_planar=False, reviewed_pose=False):
         if not self.arm.isChecked() or self.client.busy:
             return False
         try:
@@ -1971,7 +2046,8 @@ class MainWindow(QMainWindow):
             if sequence is None:
                 plane_target = self.motion_target_to_plane(target)
                 checked_target(plane, self.state['tcp'], plane_target, orientation, self.limits(),
-                               rotation_step=rotation_step)
+                               rotation_step=rotation_step, coordinated_planar=coordinated_planar,
+                               reviewed_pose=reviewed_pose)
             else:
                 plane_target = target
                 if sequence == 'pick':
@@ -1981,6 +2057,10 @@ class MainWindow(QMainWindow):
                         bounds=self.limits(), speed=self.speed.value() if speed is None else speed)
             if rotation_step:
                 args['rotation_step'] = rotation_step
+            if coordinated_planar:
+                args['coordinated_planar'] = True
+            if reviewed_pose:
+                args['reviewed_pose'] = True
             if sequence is not None:
                 args['sequence'] = sequence
             accepted = self.client.start_plane_jog(args) if jog else self.client.call('move', args)
@@ -1996,6 +2076,7 @@ class MainWindow(QMainWindow):
         self.task_running = False
         self.orientation_alignment_pending = False
         self.rotation_jog_pending = False
+        self.yaw_pivot_return_pending = False
         self.task_path = []
         self.repeat_direction = None
         self.active_jog = None

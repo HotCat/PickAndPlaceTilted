@@ -71,6 +71,29 @@ def test_production_profile_bundles_setup_and_camera_values(tmp_path, monkeypatc
                    anchor_recipe())
 
 
+def test_live_camera_tuning_updates_only_active_production_settings(tmp_path):
+    store = ProductionProfileStore(tmp_path/'profiles')
+    sources = {}
+    for key, suffix in [('cad', '.dxf'), ('intrinsics', '.json'), ('sift', '.npz')]:
+        path = tmp_path/f'{key}{suffix}'
+        path.write_bytes(key.encode())
+        sources[key] = path
+    initial = camera_parameters()
+    store.save('H89A', {'backend': 'mindvision', 'serial': 'SN-1'}, initial,
+               (1600, 1200), 'BOARD', sources, anchor_recipe())
+    updated = copy.deepcopy(initial)
+    updated['exposure']['value'] = 3949.810
+    updated['gamma']['value'] = 70
+    profile = store.update_camera_settings('H89A', updated, (1600, 1200))
+    assert profile['camera_settings']['settings']['exposure'] == 3949.810
+    assert profile['camera_settings']['settings']['gamma'] == 70
+    assert profile['camera_settings']['settings']['contrast'] == 150
+    assert profile['camera_settings']['created_at'] == store.load('H89A')['camera_settings']['created_at']
+    store._camera_store(profile['camera']).verify_applied(
+        profile['camera_settings'], updated, (1600, 1200))
+    assert store.asset_path('H89A', 'cad').read_bytes() == b'cad'
+
+
 def test_production_profile_rejects_missing_assets_and_wrong_camera(tmp_path):
     store = ProductionProfileStore(tmp_path)
     sources = {}
@@ -99,11 +122,25 @@ def test_backtracking_template_survives_profile_save_and_save_as(tmp_path):
                   sources=sources, anchor_recipe=anchor_recipe())
     store.save('A', **kwargs)
     scene = Scene()
-    template = dict(scene.template, pickup_xyz=[1., 2., 3.], capture_xyz=[1., 2., 50.],
-                    capture_yaw_deg=17.)
+    template = dict(scene.template)
     store.save_backtracking('A', template)
     assert store.load('A')['backtracking'] == template
+    from test_backtracking import make_offset
+    offset = make_offset(scene, [1., 2., 12.], 17.)
+    store.save_pickup_offset('A', offset)
+    assert store.load('A')['pickup_offset'] == offset
     store.save('A', **kwargs, overwrite=True)
     assert store.load('A')['backtracking'] == template
+    assert store.load('A')['pickup_offset'] == offset
     store.save('B', **kwargs, backtracking=template)
     assert store.load('B')['backtracking'] == template
+    # Reopening the application/store retains both absolute poses and delta.
+    reopened = ProductionProfileStore(tmp_path/'bundles')
+    assert reopened.load('A')['pickup_offset']['target_xyz'] == [1., 2., 12.]
+    assert reopened.load('A')['pickup_offset']['from_xyz'] == [0., 0., 50.]
+    # A newly captured image invalidates the old nozzle target atomically.
+    updated = dict(template, template_id='new-capture')
+    reopened.save_backtracking('A', updated)
+    assert 'pickup_offset' not in reopened.load('A')
+    with pytest.raises(ValueError, match='Record nozzle target'):
+        reopened.save_pickup_offset('A', offset)

@@ -183,7 +183,7 @@ def check_current_plane_position(plane, current_base, bounds):
 
 
 def checked_target(plane, current_base, target, orientation, bounds, max_distance=100,
-                  rotation_step=0):
+                  rotation_step=0, coordinated_planar=False, reviewed_pose=False):
     xyz = vector(target, 3)
     current = vector(current_base, 6)
     check_current_plane_position(plane, current, bounds)
@@ -191,18 +191,44 @@ def checked_target(plane, current_base, target, orientation, bounds, max_distanc
     if np.any(xyz < limits[:, 0]) or np.any(xyz > limits[:, 1]):
         raise OperatorValueError("Target is outside the plane limits")
     result = [*plane.to_base(xyz), *vector(orientation, 3).tolist()]
+    if coordinated_planar:
+        # Camera alignment permits XY and yaw in one pose, never a Z change.
+        # Retain the fixed-position check for ordinary manual rotation jogs.
+        # A reviewed taught nozzle offset is a single XY/yaw MoveL, whereas
+        # image-error corrections remain capped at 10 mm / 10 degrees.
+        max_distance = min(max_distance, 100. if reviewed_pose else 10.)
+        current_z = plane.from_base(current[:3])[2]
+        # The target was built from the GUI's captured pose; the worker reads
+        # fresh feedback again before dispatch. Do not demand micrometre-level
+        # agreement between independent samples from a stationary servo.
+        # Match the existing 0.05 mm capture-pose interlock. The bridge still
+        # rejects an intentional Z component in a coordinated XY/yaw request.
+        if abs(xyz[2] - current_z) > .05:
+            raise OperatorValueError(
+                'Coordinated camera Z changed: current {current_z:.4f} mm, target {target_z:.4f} mm, '
+                'difference {difference:.4f} mm exceeds 0.05 mm',
+                current_z=current_z, target_z=float(xyz[2]), difference=abs(float(xyz[2])-current_z))
+    if reviewed_pose:
+        max_distance = min(max_distance, 100.)
     if np.linalg.norm(np.array(result[:3])-current[:3]) > max_distance:
         raise OperatorValueError("Single move exceeds {max_distance:g} mm; use smaller moves", max_distance=max_distance)
     difference = rotation(current[3:]).T @ rotation(orientation)
     angle = math.degrees(math.acos(float(np.clip((np.trace(difference)-1)/2, -1, 1))))
     if rotation_step:
-        if not 0 < rotation_step <= 10:
-            raise OperatorValueError('Rotation jog step must be between 0 and 10 degrees')
-        if np.linalg.norm(result[:3] - current[:3]) > .5:
+        # Manual RZ uses the shared teaching limit (up to 20 degrees).
+        # Camera XY/yaw corrections retain their separate 10-degree cap;
+        # this validation runs in both the UI and worker before SDK dispatch.
+        maximum_rotation = 10 if coordinated_planar and not reviewed_pose else 20
+        if not 0 < rotation_step <= maximum_rotation:
+            raise OperatorValueError('Rotation jog step must be between 0 and {maximum_rotation:g} degrees',
+                                     maximum_rotation=maximum_rotation)
+        if not coordinated_planar and np.linalg.norm(result[:3] - current[:3]) > .5:
             raise OperatorValueError('Rotation jog must keep the TCP position fixed')
         if angle > rotation_step + .1:
             raise OperatorValueError('Rotation jog exceeds the configured angular step')
-    elif angle > 1:
+    elif reviewed_pose and angle > 20:
+        raise OperatorValueError('Reviewed yaw-pivot return orientation change exceeds 20 degrees')
+    elif not reviewed_pose and angle > 1:
         raise OperatorValueError("Tool orientation changed; lock the current orientation again")
     return result
 

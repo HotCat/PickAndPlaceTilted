@@ -238,19 +238,51 @@ feedback timestamps).
 2. In FR3 Studio, select the calibrated plane, verify the TCP, align/lock its
    orientation, verify axes/limits and enable Cartesian motion. Enable the
    existing permission for reviewed camera moves while Studio is unfocused.
-3. Jog the nozzle to the desired pickup contact and click **Record current
-   pickup pose** in backtracking. This records workpiece XYZ, heading and TCP
-   identity; it sends no motion.
-4. Lift **only workpiece Z**, preserving XY/yaw, to the saved planar calibration's
-   capture height. Keep the reference PCB fixed. Click **Capture and save
-   backtracking template**. It captures and undistorts a fresh image, registers
-   the PCB, and saves its center/heading plus the pickup and capture poses inside
-   the current production profile's `profile.json` (`backtracking` field).
-5. With a new PCB at capture height, click **Align PCB to template…** and review
-   the correction-area clearance. The algorithm corrects yaw first, obtains
-   fresh stopped feedback and a new frame, then corrects XY. It repeats until
-   measured center/yaw errors satisfy the chosen tolerances (defaults 0.20 mm
-   and 0.30°). The tolerance defaults are stored when teaching a template.
+3. Click **4 Return to initial vision position** (the first planar XY capture / yaw
+   pivot). Put the reference PCB in the camera field of view. Click **1 Record
+   initial vision position**, then **2 Capture and save backtracking template**
+   without moving the robot or PCB between these two actions. This saves the
+   absolute workpiece capture XYZ, TCP orientation and undistorted PCB image pose
+   in the current production profile's `profile.json` (`backtracking` field).
+4. Keep this PCB fixed. Manually jog the nozzle onto its desired pickup target,
+   including descending to the surface if needed. Click **Record nozzle target
+   (absolute workpiece XYZ)**. This records the absolute target and calculates
+   **offset = nozzle target − saved vision capture position**. The page shows
+   both XYZ positions and their difference. Recording the target again replaces
+   only the target; it never resets the vision reference.
+5. The operational sequence is **4 → 3 → 5**. Return to the initial vision position
+   with **4**, put the PCB in view, then click **3 Align PCB to template**.
+   The algorithm sends XY translation and yaw together in one controller MoveL
+   target, obtains fresh stopped feedback and captures a new frame. It repeats
+   until measured center/yaw errors satisfy the chosen tolerances (defaults
+   0.20 mm and 0.30°). Each measurement is written to the camera status and launcher
+   log with measured center/yaw errors and observed/template image poses.
+6. Click **5 Apply saved nozzle offset at vision Z**. It applies the saved relative
+   XY/yaw transform from the aligned pose. When alignment changes TCP yaw, the
+   taught XY vector rotates by that yaw difference. Current vision Z is preserved;
+   **the recorded target surface Z is saved for inspection but is not commanded**.
+   Manually descend afterward to verify the pickup position. Button 3 performs
+   alignment only and never applies the nozzle offset automatically.
+
+The old A/B buttons are removed. Existing A/B offsets cannot be used with this
+workflow: teach **4 → 1 → 2**, then jog and **Record nozzle target** once. Saving a
+new image template clears the previous nozzle target because the PCB placement
+may have changed. The vision template and its target are saved together under the
+current production profile and restored when reopening the app.
+
+Taught nozzle offsets allow up to **100 mm total XY distance and ±20° yaw**,
+independently of the ±20 mm PCB vision-correction region. Button 5 sends **one
+MoveL combining the entire XY translation and yaw rotation**, preserving vision Z.
+Studio checks the plane bounds, 100 mm distance and 20° orientation limits again
+before dispatch. Restart both Camera Preview and FR3 Studio for this protocol.
+To teach yaw, jog the nozzle to the desired heading before recording its target.
+After alignment, final yaw = aligned yaw + taught yaw difference; the taught XY
+vector rotates by the alignment yaw difference. Roll/pitch offsets are not taught.
+If target recording fails, the reason remains beside button 5 until a target is
+successfully saved. If the target has the same XY/yaw as the
+vision reference (for example, only surface Z differs), button 5 reports that no
+movement is needed and sends no command. Clicking 4 when already at the initial
+vision pose likewise sends no command.
 
 The allowed correction range is ±20 mm per workpiece X/Y axis and ±20° yaw.
 Each move is further limited by FR3 Studio's shared travel limits and the
@@ -263,7 +295,8 @@ Yaw is computed using the calibrated orbit basis so image mirroring and angle
 signs are handled explicitly. Center translation includes the TCP-to-camera
 lever arm: rotations happen around the calibrated TCP-axis projection, not
 around the image center or the PCB center. The XY Jacobian rotates with current
-TCP yaw. Re-imaging after each step corrects prediction error instead of
+TCP yaw. When yaw is travel-limited, XY is recalculated for that actual partial
+rotation before its own distance cap is applied. Re-imaging after each step corrects prediction error instead of
 assuming command acceptance means alignment succeeded.
 
 The loop stops on incompatible camera/plane/TCP calibration, Z mismatch, stale
@@ -274,11 +307,12 @@ camera. An in-flight failure or Cancel requests Studio's software stop (which
 requires reconnecting/rearming as with Studio's Stop button); a failed stop
 request is reported explicitly. Closing the dialog waits for this cancellation.
 
-先手动对准吸嘴并记录取料位姿，再仅沿工件 Z 抬升到平面标定的拍照高度，采集并保存
-回溯模板。新 PCB 进入视野后，在相同拍照高度点击“将 PCB 对齐模板”，确认运动空间。
-系统先校正偏航，再重新拍照校正 XY，直到视觉测量误差小于所设容差。模板保存在当前
-生产配置中；更换相机模式、内参、平面、TCP 或配准资产后需要重新示教。此功能只完成
-拍照高度的对齐，不执行下降或吸取。
+先点击“4 返回初始拍照位置”，将参考 PCB 放入视野，依次点击“1 记录初始拍照位置”
+和“2 拍照并保存回溯模板”。保持 PCB 不动，点动吸嘴到 PCB 上的目标表面，再点击
+“记录吸嘴目标（绝对工件 XYZ）”。偏移始终等于目标绝对坐标减去模板拍照坐标。
+正常运行顺序为 **4 → 3 → 5**：返回拍照位、视觉对齐、应用吸嘴偏移。第 5 步保持当前
+拍照高度，不下降到已记录的表面 Z，请手动下降验证。模板和目标保存在当前生产配置中；
+重新采集模板后必须重新示教吸嘴目标。旧 A/B 偏移不再使用。
 
 ### Shared planar calibration / 全局平面标定
 
@@ -318,3 +352,59 @@ measurement, not continuous tracking; starting another operation clears it.
 模板叠加在去畸变的实时图像上。定位运动期间不显示中间检测结果；成功完成后，以橙色
 显示最终检测中心与旋转包围框，与青色模板对比。橙色结果是最后一次测量，并非实时跟踪；
 开始下一次操作时自动清除。复选框仅控制显示，不改变定位目标或运动使能。
+
+After updating coordinated XY/yaw motion, restart **both Camera Preview and
+FR3/Cartesian Studio**. A running Python process keeps its old implementation
+until restarted; restarting only the camera does not update Studio. Camera
+backtracking checks Studio's advertised motion capabilities before capture or
+motion and reports a restart requirement for an older bridge without requesting
+a stop. Then reconnect, verify the TCP/plane and enable Cartesian motion.
+
+更新 XY/偏航同步运动功能后，请同时重启相机预览和 FR3/Cartesian Studio。只重启相机
+不会更新正在运行的 Studio。回溯定位在拍照或发出运动指令前检查兼容性；旧版 Studio 会
+提示重启，不会因此请求停止。重启后重新连接、确认 TCP/工件平面并启用笛卡尔运动。
+
+Coordinated motion keeps the requested workpiece Z unchanged. Because Studio
+and its worker sample the stationary controller at different times, the worker
+allows 0.05 mm of feedback difference (the existing capture-pose tolerance),
+rather than demanding 0.001 mm agreement. Larger differences are rejected with
+current Z, target Z and their difference; the separate 0.5 mm calibrated-height
+interlock remains in force.
+
+A queued camera command now carries a motion ID. Studio publishes a matching
+worker rejection or completion through the local link. A definite rejection
+before an SDK motion call ends backtracking promptly and preserves the connection
+instead of waiting 45 seconds and requesting stop. Cartesian motion remains
+disarmed after a rejected command. Unknown outcomes, changed sessions and
+communication failures still use the stop path.
+
+同步运动保持目标工件 Z 不变。Studio 与工作进程先后读取静止反馈时允许 0.05 mm 的差异，
+超出后显示当前 Z、目标 Z 和差值；0.5 mm 标定拍照高度检查保持有效。工作进程明确拒绝、
+尚未发送的运动会立即反馈给相机，不再等待 45 秒后请求停止；连接保留，但需重新启用
+笛卡尔运动。通信异常或无法确认是否执行时仍请求停止。
+
+### Return to the planar calibration yaw pivot / 返回平面标定偏航轴心
+
+The backtracking page's **4 Return to initial vision position**
+button returns to the first of the nine XY captures in the shared planar
+calibration. The three yaw captures were taken at that same TCP XYZ, so this is
+the calibrated yaw pivot. Studio uses that capture's absolute workpiece XYZ and
+base TCP orientation; the return no longer depends on the separately recorded
+pickup pose.
+
+The confirmation dialog shows the target pose. This is a real robot move; check
+the nozzle, PCB and path clearance before accepting. Studio requires the current
+verified TCP/base workpiece and Cartesian motion to be ready. The target must be
+inside the workpiece plane bounds and within the 100 mm linear and 20 degree
+orientation limits for one move. Jog closer first if needed. The app waits for
+fresh stopped feedback at the full pivot pose. It does not operate vacuum or
+pick a part.
+
+“4 返回初始拍照位置”会返回全局平面标定中九个 XY 采样的第一个 TCP 位姿。
+三个偏航采样就在该 XYZ 位置完成，因此它是标定的偏航轴心。Studio 使用该采样记录的
+绝对工件 XYZ 和基坐标 TCP 姿态，不再依赖单独记录的取料位姿。
+
+确认窗口会显示目标位姿。这是真实机器人运动；执行前请检查吸嘴、PCB 和路径空间。
+Studio 必须已验证 TCP/基工件坐标并启用笛卡尔运动。目标须在工件平面行程内，单次平移
+不超过 100 mm、姿态变化不超过 20°；超出时请先手动靠近。程序会等待新鲜的停止反馈
+确认到达完整偏航轴心位姿，不会控制真空或执行取料。

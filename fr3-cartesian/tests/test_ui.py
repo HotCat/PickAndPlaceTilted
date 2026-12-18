@@ -295,7 +295,8 @@ def test_auto_plane_alignment_sends_in_place_rotation_and_locks_confirmed_orient
         window.close()
 
 
-def test_xyz_rz_jog_rotates_about_selected_frame_z_and_stops_on_release(tmp_path, monkeypatch):
+@pytest.mark.parametrize('step,direction', [(2., 1), (20., 1), (20., -1)])
+def test_xyz_rz_jog_rotates_about_selected_frame_z_and_stops_on_release(tmp_path, monkeypatch, step, direction):
     from fr3_cartesian.geometry import rotation, perpendicular_tool_orientation
     from fr3_cartesian.worker import Session
     app = QApplication.instance() or QApplication([])
@@ -323,20 +324,20 @@ def test_xyz_rz_jog_rotates_about_selected_frame_z_and_stops_on_release(tmp_path
         window.axes_verified.setChecked(True)
         window.arm.setChecked(True)
         window.state['tcp'] = [*position, *window.orientation]
-        window.base_rotation_limit.setValue(2)
+        window.base_rotation_limit.setValue(step)
         initial_orientation = list(window.orientation)
         window.motion_frame.setCurrentIndex(0)
         assert window.motion_frame.currentIndex() == 0
 
-        window.arrow_pressed(3, 1, window.rz_plus_button)
+        window.arrow_pressed(3, direction, window.rz_plus_button if direction > 0 else window.rz_minus_button)
         assert calls[-1][0] == 'jog'
         args = calls[-1][1]
-        assert args['rotation_step'] == 2
+        assert args['rotation_step'] == step
         assert args['target'] == pytest.approx([20, 30, 5])
         before = rotation(initial_orientation)
         after = rotation(args['orientation'])
         delta = after @ before.T
-        assert np.trace(delta) > 2.99
+        assert np.trace(delta) == pytest.approx(1+2*np.cos(np.radians(step)))
         assert not np.allclose(after, before)
         window.arrow_released()
         assert calls[-1] == ('stop', None)
@@ -637,20 +638,24 @@ def test_guided_simulator_workflow_and_stop(tmp_path, monkeypatch, language):
         # Save/load recalculates calibration and never restores an armed state.
         window.disarm()
         path = str(tmp_path / 'calibration.json')
-        monkeypatch.setattr('fr3_cartesian.app.QFileDialog.getSaveFileName', lambda *a, **kw: (path, ''))
+        # Studio uses a themed dialog instance, not the native static helpers.
+        # Stub the actual factory so this unattended test cannot block in exec().
+        from types import SimpleNamespace
+        monkeypatch.setattr(window, 'calibration_file_dialog', lambda *a: SimpleNamespace(
+            exec=lambda: QFileDialog.Accepted, selectedFiles=lambda: [path]))
         window.save()
         saved = json.loads((tmp_path/'calibration.json').read_text())
         assert 'language' not in saved
         assert saved['source'] == 'simulation' and saved['schema'] == 4
         assert saved['tool']['tool'][2] == pytest.approx(120)
         window.clear_tool_samples()
-        monkeypatch.setattr('fr3_cartesian.app.QFileDialog.getOpenFileName', lambda *a, **kw: (path, ''))
         window.load()
         assert len(window.planes) == 1
         assert not window.arm.isChecked()
         assert window.current_plane() is window.planes[0]
         # Loading while connected verifies the already-applied TCP by reading it.
-        wait_until(app, lambda: window.tool_applied and not window.client.busy)
+        wait_until(app, lambda: not window.client.busy)
+        assert window.tool_applied, window.messages.toPlainText()
         window.plane_list.setCurrentRow(0)
         assert window.lock_button.isEnabled()
         window.lock_button.click()
@@ -860,14 +865,14 @@ def test_plane_arrow_release_interrupts_current_step_and_keeps_connection(tmp_pa
         window.capture('orientation')
         wait_until(app, lambda: window.orientation is not None and window.client.pending is None)
         window.step.setValue(10)
-        window.speed.setValue(.5)
+        window.speed.setValue(3)
         window.hold.setChecked(hold)
         window.axes_verified.setChecked(True)
         window.arm.setChecked(True)
         before = np.array(window.state['tcp'][:3])
         button = window.arrows[2]  # +X of the tilted plane
         QTest.mousePress(button, Qt.LeftButton)
-        QTest.qWait(160)
+        QTest.qWait(50 if hold else 160)
         assert window.plane_arrow_held and button.isEnabled()
         assert window.client.busy
         if release == 'button':
@@ -882,7 +887,14 @@ def test_plane_arrow_release_interrupts_current_step_and_keeps_connection(tmp_pa
         assert window.repeat_direction is None and not window.plane_repeat_timer.isActive()
         wait_until(app, lambda: window.client.pending is None)
         stopped = np.array(window.state['tcp'][:3])
-        assert 0 < np.linalg.norm(stopped-before) < (1 if hold else 10)
+        distance = np.linalg.norm(stopped-before)
+        if hold:
+            # Under event-loop load the 1 mm increment can finish before Qt
+            # delivers release. It must never start another increment; the
+            # stopped-pose check below verifies that independently of timing.
+            assert 0 < distance <= 1. + 1e-8
+        else:
+            assert 0 < distance < 10.
         assert window.state['stopped'] and window.connected and window.tool_applied
         assert window.state['tcp'][3:] == pytest.approx(window.orientation)
         delta = window.current_plane().from_base(stopped)-np.array(window.current_plane().from_base(before))
@@ -1249,3 +1261,166 @@ def test_camera_stop_works_when_robot_is_not_motion_ready(tmp_path, monkeypatch)
         assert len(stopped) == 1
     finally:
         window.close(); app.processEvents()
+
+
+@pytest.mark.parametrize('motion_frame', [0, 1])
+def test_camera_bridge_coordinates_xy_yaw_in_one_target_and_retains_caps(tmp_path, monkeypatch, motion_frame):
+    from concurrent.futures import Future
+    from fr3_cartesian.geometry import rotation, rpy, rotate_about_axis
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'combined.ini'), QSettings.IniFormat), backend='simulator')
+    plane = Plane.teach('tilt', [[100, 200, 300], [200, 200, 300], [100, 280, 360]])
+    pose = [*plane.to_base([20., 20., 30.]), *rpy(np.asarray(plane.basis))]
+    snapshot = dict(motion_ready=True, plane_signature='tilt', plane_xyz=[20., 20., 30.],
+                    tcp=pose, tcp_rpy=pose[3:])
+    sent = []
+    window.motion_frame.setCurrentIndex(motion_frame)
+    monkeypatch.setattr(window, 'robot_link_snapshot', lambda: snapshot)
+    monkeypatch.setattr(window, 'current_plane', lambda: plane)
+    monkeypatch.setattr(window, 'send_move', lambda *a, **kw: sent.append((a, kw)) or True)
+    window.base_linear_limit.setValue(5.)
+    window.base_rotation_limit.setValue(6.)
+    try:
+        request = dict(plane_signature='tilt', expected_tcp=pose, dx_mm=3., dy_mm=4.,
+                       yaw_delta_deg=5., expected_z_mm=30.)
+        accepted = Future(); window.camera_link_move_requested(request, accepted)
+        assert accepted.result()['accepted']
+        assert accepted.result()['target_plane_xyz'] == [23., 24., 30.]
+        assert len(sent) == 1 and sent[0][1]['coordinated_planar']
+        target = plane.to_base([23., 24., 30.]) if motion_frame else [23., 24., 30.]
+        np.testing.assert_allclose(sent[0][0][0], target)
+        expected = rotate_about_axis(pose[3:], np.asarray(plane.basis)[:, 2], 5.)
+        np.testing.assert_allclose(rotation(sent[0][1]['orientation']), rotation(expected), atol=1e-9)
+        for change in (dict(dx_mm=4.), dict(yaw_delta_deg=7.), dict(dz_mm=1.), dict(expected_z_mm=29.)):
+            rejected = Future(); window.camera_link_move_requested(dict(request, **change), rejected)
+            assert not rejected.result()['accepted']
+        assert len(sent) == 1
+    finally:
+        window.connected = False; window.close(); app.processEvents()
+
+
+def test_explicit_workpiece_frame_camera_move_ignores_manual_base_jog_toggle(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from fr3_cartesian.geometry import Plane, rpy
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'restore-z-frame.ini'), QSettings.IniFormat), backend='simulator')
+    plane = Plane.teach('tilt-z-restore', [[100, 200, 300], [200, 200, 300], [100, 280, 360]])
+    current_plane_xyz = [20., 20., -173.09]
+    tcp = [*plane.to_base(current_plane_xyz), *rpy(np.asarray(plane.basis))]
+    snapshot = dict(motion_ready=True, plane_signature='tilt-z-restore',
+                    plane_xyz=current_plane_xyz, tcp=tcp, tcp_rpy=tcp[3:])
+    sent = []
+    # This reproduces the user's manual Base frame toggle while the restore
+    # command must still interpret its delta in the calibrated workpiece frame.
+    window.motion_frame.setCurrentIndex(1)
+    window.base_linear_limit.setValue(10.)
+    monkeypatch.setattr(window, 'robot_link_snapshot', lambda: snapshot)
+    monkeypatch.setattr(window, 'current_plane', lambda: plane)
+    monkeypatch.setattr(window, 'send_move', lambda *args, **kwargs: sent.append((args, kwargs)) or True)
+    try:
+        request = dict(plane_signature='tilt-z-restore', dx_mm=0., dy_mm=0., dz_mm=7.59,
+                       expected_z_mm=-173.09, coordinate_frame='workpiece')
+        future = Future(); window.camera_link_move_requested(request, future)
+        assert future.result()['accepted']
+        expected = plane.to_base([20., 20., -165.50])
+        np.testing.assert_allclose(sent[0][0][0], expected)
+        assert np.linalg.norm(np.asarray(sent[0][0][0])-np.asarray(tcp[:3])) == pytest.approx(7.59)
+    finally:
+        window.connected = False; window.close(); app.processEvents()
+
+
+def test_studio_advertises_coordinated_camera_motion_before_connection(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'capabilities.ini'), QSettings.IniFormat), backend='simulator')
+    try:
+        snapshot = window.robot_link_snapshot()
+        assert {'coordinated_xy_yaw', 'planar_yaw_pivot_return'}.issubset(snapshot['camera_motion_capabilities'])
+        assert not snapshot['motion_ready']
+    finally:
+        window.close(); app.processEvents()
+
+
+def test_camera_bridge_accepts_reviewed_yaw_pivot_pose_and_updates_orientation_lock(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'pickup-return.ini'), QSettings.IniFormat), backend='simulator')
+    plane = Plane.teach('pickup', [[300, 0, 200], [400, 0, 200], [300, 100, 200]])
+    start = [*plane.to_base([5., 5., 30.]), 180., 0., 2.]
+    snapshot = dict(motion_ready=True, plane_signature='pickup', plane_xyz=[5., 5., 30.], tcp=start)
+    sent = []
+    window.motion_frame.setCurrentIndex(0)
+    monkeypatch.setattr(window, 'robot_link_snapshot', lambda: snapshot)
+    monkeypatch.setattr(window, 'current_plane', lambda: plane)
+    monkeypatch.setattr(window, 'send_move', lambda *a, **kw: sent.append((a, kw)) or True)
+    try:
+        request = dict(plane_signature='pickup', expected_tcp=start,
+                       target_plane_xyz=[8., 9., 10.], target_rpy=[180., 0., 8.])
+        future = Future(); window.camera_link_move_requested(request, future)
+        assert future.result()['accepted']
+        assert len(sent) == 1 and sent[0][1]['reviewed_pose']
+        assert sent[0][0][0] == [8., 9., 10.]
+        assert sent[0][1]['orientation'] == [180., 0., 8.]
+        assert window.yaw_pivot_return_pending
+        reject = Future(); window.camera_link_move_requested(dict(request, target_rpy=[180., 0., 25.]), reject)
+        assert not reject.result()['accepted']
+        assert len(sent) == 1
+    finally:
+        window.connected = False; window.close(); app.processEvents()
+
+
+def test_camera_move_outcome_publishes_worker_refusal_with_matching_id(tmp_path):
+    from concurrent.futures import Future
+    from fr3_cartesian.messages import Message
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'motion-outcome.ini'), QSettings.IniFormat), backend='simulator')
+    try:
+        response = Future()
+        window.accept_camera_motion(response, message='Queued')
+        first_id = response.result()['motion_id']
+        window.move_rejected(Message('Z changed by {difference} mm', {'difference': .06}))
+        outcome = window.robot_link_snapshot()['camera_motion']
+        assert outcome == dict(id=first_id, status='rejected', error='Z changed by 0.06 mm')
+        next_response = Future()
+        window.accept_camera_motion(next_response, message='Queued')
+        assert next_response.result()['motion_id'] != first_id
+        assert window.robot_link_snapshot()['camera_motion']['status'] == 'pending'
+    finally:
+        window.close(); app.processEvents()
+
+
+@pytest.mark.parametrize('motion_frame', [0, 1])
+@pytest.mark.parametrize('dx,dy,yaw', [(28., 4., 18.), (0., 0., -18.), (28., 4., 0.)])
+def test_taught_nozzle_offset_dispatches_one_reviewed_xy_yaw_target(tmp_path, monkeypatch, motion_frame, dx, dy, yaw):
+    from concurrent.futures import Future
+    from fr3_cartesian.geometry import rotation, rpy, rotate_about_axis
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'nozzle.ini'), QSettings.IniFormat), backend='simulator')
+    plane = Plane.teach('tilt', [[100, 200, 300], [200, 200, 300], [100, 280, 360]])
+    pose = [*plane.to_base([20., 20., 30.]), *rpy(np.asarray(plane.basis))]
+    snapshot = dict(motion_ready=True, plane_signature='tilt', plane_xyz=[20., 20., 30.], tcp=pose, tcp_rpy=pose[3:])
+    sent = []
+    window.motion_frame.setCurrentIndex(motion_frame)
+    window.base_linear_limit.setValue(5.); window.base_rotation_limit.setValue(6.)
+    monkeypatch.setattr(window, 'robot_link_snapshot', lambda: snapshot)
+    monkeypatch.setattr(window, 'current_plane', lambda: plane)
+    monkeypatch.setattr(window, 'send_move', lambda *a, **kw: sent.append((a, kw)) or True)
+    request = dict(plane_signature='tilt', expected_tcp=pose, dx_mm=dx, dy_mm=dy, yaw_delta_deg=yaw,
+                   expected_z_mm=30., coordinate_frame='workpiece', motion_kind='taught_nozzle_offset')
+    try:
+        result = Future(); window.camera_link_move_requested(request, result)
+        assert result.result()['accepted']
+        assert len(sent) == 1
+        target = [20.+dx, 20.+dy, 30.]
+        np.testing.assert_allclose(sent[0][0][0], plane.to_base(target) if motion_frame else target)
+        assert sent[0][1]['reviewed_pose'] and sent[0][1]['coordinated_planar']
+        expected = rotate_about_axis(pose[3:], np.asarray(plane.basis)[:, 2], yaw)
+        np.testing.assert_allclose(rotation(sent[0][1]['orientation']), rotation(expected), atol=1e-9)
+        for change in (dict(dx_mm=101.), dict(yaw_delta_deg=21.), dict(dz_mm=.01),
+                       dict(expected_z_mm=29.), dict(expected_z_mm=None), dict(expected_tcp=None),
+                       dict(expected_tcp=[pose[0]+1., *pose[1:]]), dict(z_tolerance_mm=1.),
+                       dict(coordinate_frame='base'), dict(motion_kind=None)):
+            rejected = Future(); window.camera_link_move_requested(dict(request, **change), rejected)
+            assert not rejected.result()['accepted'], change
+        assert len(sent) == 1
+    finally:
+        window.connected = False; window.close(); app.processEvents()

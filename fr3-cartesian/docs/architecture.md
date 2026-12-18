@@ -117,9 +117,43 @@ Two different controller operations are intentional:
 
 Native teaching uses `StartJOG(ref=0)` for joints and `ref=2` for base Cartesian
 axes, paired with `StopJOG(ref=1)` and `ref=3` respectively. Joint speed and base
-TCP jog speed are separate **controller percentages**, 1–10%, default 3%. The TCP
-setting also applies to RX/RY/RZ; it is not a calibrated physical mm/s command.
-Travel caps stop a held jog even if the operator does not release its button.
+TCP jog speed are separate **controller percentages**. Joint jog stays at 1–10%;
+base TCP jog supports 1–100%, default 3%. Its acceleration percentage tracks the
+selected TCP jog speed (with a 10% minimum), so a short capped stroke can ramp up
+when a higher speed is selected. The TCP setting also applies to RX/RY/RZ; it is
+not a calibrated physical mm/s command. Travel caps stop a held jog even if the
+operator does not release its button.
+
+The `3 XYZ controls` workpiece-plane speed is a separate MoveL percentage,
+3–100%, default 3%. It remains editable while Cartesian motion is armed, but is
+locked while a command is in flight. Workpiece-plane targets are converted to
+base-frame poses before dispatch, so this setting applies to plane jogs and
+absolute XYZ moves regardless of the selected jog-coordinate display.
+
+## Camera-guided alignment and taught nozzle offsets
+
+The localhost bridge distinguishes iterative image corrections from a reviewed
+nozzle displacement. Image corrections combine XY and plane-normal yaw in one
+MoveL, limited to the smaller of the shared jog limits and 10 mm / 10 degrees.
+A `taught_nozzle_offset` request instead carries the entire taught XY/yaw
+displacement in one MoveL, capped at 100 mm total XY and 20 degrees. It requires
+the captured TCP pose, explicit workpiece coordinates, zero commanded Z delta,
+and the calibrated vision-height interlock. Both the UI and worker validate
+plane bounds, distance, orientation and fixed Z before controller dispatch.
+
+The camera client checks the `single_nozzle_offset` capability before sending
+this request. Each accepted command has a motion ID so the client can distinguish
+a definite worker rejection from an ambiguous communication failure. Completion
+still requires fresh stopped feedback at the target; queue acceptance alone is
+not proof of arrival. The operator's workpiece TCP speed applies to these moves.
+
+Nozzle teaching stores an immutable image-capture reference and a separately
+recorded absolute nozzle target. XY offset is target minus reference, and yaw
+offset is their wrapped heading difference. Applying the offset rotates its XY
+vector by the alignment heading change, then adds the saved relative yaw.
+Surface Z is retained for inspection but is never commanded by this action.
+A template identity binds the two records; teaching a new image invalidates the
+previous nozzle target. Neither alignment nor offset application operates vacuum.
 
 ## Persistence and migration
 

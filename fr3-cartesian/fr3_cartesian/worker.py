@@ -510,8 +510,13 @@ class Session:
         if ref not in (0, 2) or not 1 <= axis <= 6 or direction not in (0, 1):
             raise OperatorValueError("Invalid jog reference, axis, or direction")
         maximum = 10 if ref == 0 or axis >= 4 else 50
-        if not 0 < distance <= maximum or not 0 < speed <= 10:
+        maximum_speed = 10 if ref == 0 else 100
+        if not 0 < distance <= maximum:
             raise OperatorValueError("Jog travel is out of range or speed exceeds 10%")
+        if not 0 < speed <= maximum_speed:
+            if ref == 0:
+                raise OperatorValueError("Jog travel is out of range or speed exceeds 10%")
+            raise OperatorValueError("Base Cartesian jog speed must be in (0, 100]%")
         if state['mode'] != 1:
             raise OperatorError("Use controller manual mode for teaching jog")
         if self.sim:
@@ -519,7 +524,11 @@ class Session:
             self.sim_jog = dict(ref=ref, axis=axis, direction=direction, distance=distance,
                                 speed=speed, origin=origin, started=time.monotonic())
         else:
-            check(self.robot.StartJOG(ref, axis, direction, distance, vel=speed, acc=10), "StartJOG")
+            # StartJOG takes independent velocity and acceleration percentages.
+            # Keeping acceleration fixed at 10% made short bounded strokes feel
+            # slow even when the TCP velocity control was raised substantially.
+            acceleration = min(100, max(10, speed))
+            check(self.robot.StartJOG(ref, axis, direction, distance, vel=speed, acc=acceleration), "StartJOG")
         return self.read()
 
     def stop_jog(self, stop_ref):
@@ -533,13 +542,15 @@ class Session:
         return self.read()
 
     def move(self, plane, target, orientation, bounds, speed, jog_token=None, sequence=None,
-             rotation_step=0):
+             rotation_step=0, coordinated_planar=False, reviewed_pose=False):
         state = self.ready(motion=True)
         if plane.get('reference') != 'robot_base':
             raise MoveRejected("This plane was captured with the old coordinate-frame bug. Load a recovered base-frame calibration or reteach the plane before using it.")
         if self.slot == 0:
             raise MoveRejected("Apply a calibrated tool before moving")
-        maximum_speed = 100 if sequence in ('pick', 'transfer') else 10
+        # Direct Cartesian jogs and taught sequence segments use the FAIRINO
+        # percentage speed parameter, so allow the full controller range.
+        maximum_speed = 100
         if not 0 < speed <= maximum_speed:
             raise MoveRejected("Cartesian speed must be in (0, {maximum:g}]%", maximum=maximum_speed)
         if state['tool'] != self.slot:
@@ -556,11 +567,14 @@ class Session:
                 raise MoveRejected("Base workpiece 0 has a nonzero offset. Click “Use base workpiece 0” before moving.")
         try:
             frame = Plane.teach(plane['name'], plane['points'])
+            if coordinated_planar and (sequence is not None or jog_token is not None):
+                raise OperatorValueError('Coordinated camera motion cannot be a sequence or held jog')
             if sequence not in (None, 'pick', 'transfer') or (sequence is not None and jog_token is not None):
                 raise OperatorValueError('Invalid sequence motion request')
             if sequence is None:
                 pose = checked_target(frame, state['tcp'], target, orientation, bounds,
-                                      rotation_step=rotation_step)
+                                      rotation_step=rotation_step, coordinated_planar=coordinated_planar,
+                                      reviewed_pose=reviewed_pose)
             else:
                 # A recipe explicitly teaches full base TCP poses. Retain those
                 # orientations and check the pickup box only on source moves.
