@@ -284,7 +284,76 @@ vision reference (for example, only surface Z differs), button 5 reports that no
 movement is needed and sends no command. Clicking 4 when already at the initial
 vision pose likewise sends no command.
 
-The allowed correction range is ±20 mm per workpiece X/Y axis and ±20° yaw.
+For faster operation, use **3 + 5 Combined move (no image recheck)…** below
+button 5. Existing templates and nozzle targets work with this additional action;
+buttons 3 and 5 retain their independent behavior. Start at vision Z with the PCB
+visible, or return there with button 4 first.
+
+The combined action captures and undistorts one fresh frame, measures the PCB,
+and calculates the full vision XY/yaw correction. It then rotates the taught
+nozzle XY offset by the predicted alignment heading and adds the taught yaw
+difference. The resulting final pose is sent as **one straight MoveL**, with no
+stop at an intermediate camera-aligned pose, no second image, and no retry loop.
+It uses the existing workpiece TCP speed and keeps current vision Z. Robot
+feedback still confirms arrival, but there is no image-settling delay afterward.
+The log labels the image error as an initial measurement; final visual error is
+unmeasured, so no detected final overlay is shown. Live video and the optional
+template overlay continue normally. The separate destination-fixture secondary
+correction is taught and run with its own buttons; it does not alter this action.
+
+The initial vision correction must be within ±20 mm per XY axis and ±20° yaw;
+the **combined** command must fit within 100 mm total XY / ±20° yaw and Studio
+plane bounds. Two individually valid transforms can have a sum above these
+limits; the action rejects that sum without clipping it or splitting movement.
+The direct path differs from doing 3 and 5 separately, so review its clearance
+in the confirmation dialog. This action does not descend or operate vacuum.
+
+### Secondary vision correction at the destination fixture
+
+The separate **Record destination fixture baseline** action teaches the desired
+PCB pose after the board has been seated completely in the tight-fit fixture.
+Keep the robot stopped, jog the TCP/nozzle to the intended placement pose, and
+record a fresh camera frame. The saved profile stores the undistorted PCB image
+pose together with the TCP workpiece XYZ/yaw, base TCP record, tool identity,
+plane signature, and a fingerprint of the CAD, SIFT, anchors, intrinsics and
+shared planar mapping. Re-teach if those calibration assets change.
+
+During production, carry a PCB to a clear position near the fixture where the
+camera can see a textured PCB patch, then use **Secondary fixture correction
+(carrying PCB)**. It uses the same undistorted planar camera-to-workpiece
+mapping, and permits a partial PCB view while preserving SIFT inlier and
+consensus checks. It rejects scale disagreement above 5%, which guards against
+using the shared planar mapping when the carried-board camera height differs
+too much from the taught fixture height. The current nozzle/PCB setup has been
+operator-tested with acceptable secondary-correction precision using this shared
+mapping; no dedicated hand-eye calibration is required for that setup. A future
+height or mounting change requires accuracy to be checked again.
+
+The correction composes the observed camera-relative PCB transform with the
+saved fixture TCP pose, accounting for the PCB being rigidly carried by the
+nozzle. It sends at most one coordinated workpiece-frame XY/yaw MoveL, capped
+at 10 mm and ±10° and by the current shared Studio travel limits; larger
+corrections are rejected and require repositioning.
+The current workpiece Z is explicitly held, robot feedback must confirm the
+target, and no descent or gripper/vacuum action occurs. This is a one-shot
+correction: it does not recapture the image or measure the remaining visual
+error after motion. The operator must review the straight path and confirm the
+board is retained before running it; verify fixture seating independently.
+
+“Record destination fixture baseline” 记录 PCB 完全入夹具后的目标 PCB/TCP 相对位姿，保存在
+当前生产配置中。运输阶段在夹具附近且相机能看到 PCB 纹理时，运行“Secondary fixture
+correction”。它允许局部 PCB 画面，但要求比例差不超过 5%，并且只发送一条不超过
+10 mm / ±10° 的工件坐标 XY/偏航 MoveL；保持当前 Z，不下降、不松夹爪、不复拍验证。
+当前吸嘴/PCB 配置已实测确认精度可接受，继续共用平面标定，无需专用手眼标定。
+若后续高度或安装位置改变，需要重新验证精度。
+
+“3 + 5 合并运动（不复拍）”只采集一次图像，将视觉校正与示教吸嘴 XY/偏航偏移
+合成为一条直线 MoveL，保持当前拍照 Z。机器人反馈确认到位，但不复拍验证、不迭代；
+最终视觉误差未经测量，不绘制最终检测叠加。原有 3、5 按钮保持原来的功能。
+合并结果必须满足总 XY 100 mm、偏航 ±20° 和工件平面边界限制；二次视觉校正使用独立按钮执行。
+
+For the original **3 Align PCB to template**, the allowed correction range is
+±20 mm per workpiece X/Y axis and ±20° yaw.
 Each move is further limited by FR3 Studio's shared travel limits and the
 existing 10 mm / 10° camera correction caps. Z remains at capture height
 (with a 0.5 mm interlock); this action **does not descend or operate vacuum**.

@@ -162,8 +162,11 @@ class ProductionProfileStore:
             existing_profile = self.load(name)
             backtracking = existing_profile.get('backtracking')
             pickup_offset = existing_profile.get('pickup_offset')
+            secondary_vision = existing_profile.get('secondary_vision')
         else:
-            pickup_offset = self.load(name).get('pickup_offset') if manifest.exists() else None
+            existing_profile = self.load(name) if manifest.exists() else {}
+            pickup_offset = existing_profile.get('pickup_offset')
+            secondary_vision = existing_profile.get('secondary_vision')
         target.mkdir(parents=True, exist_ok=True)
 
         camera_store = self._camera_store(camera_identity)
@@ -234,6 +237,8 @@ class ProductionProfileStore:
             data['backtracking'] = backtracking
         if pickup_offset is not None:
             data['pickup_offset'] = pickup_offset
+        if secondary_vision is not None:
+            data['secondary_vision'] = secondary_vision
         self.validate(data, check_assets=False)
         atomic_json(manifest, data)
         self.validate(data)
@@ -273,5 +278,25 @@ class ProductionProfileStore:
         finite([offset['from_yaw_deg'], offset['target_yaw_deg'], offset['dx_mm'],
                 offset['dy_mm'], offset['dz_mm'], offset['yaw_delta_deg'], offset['capture_z_mm']], (7,))
         data['pickup_offset'] = offset
+        atomic_json(self.manifest_path(name), data)
+        return data
+
+    def save_secondary_vision(self, name, baseline):
+        """Persist the PCB-in-fixture pose relative to the verified camera TCP."""
+        from .backtracking import finite, validate_secondary_baseline
+        data = self.load(name)
+        from .cad import load_board
+        board = load_board(self.asset_path(name, 'cad'), data['board_layer'])
+        context = {'fingerprint': baseline.get('fingerprint'),
+                   'planar': {'plane_signature': baseline.get('plane_signature')},
+                   'template': data.get('backtracking'), 'board': board}
+        validate_secondary_baseline(baseline, context)
+        finite(baseline['matrix'], (2, 3))
+        finite(baseline['center_px'], (2,))
+        finite(baseline['capture_xyz'], (3,))
+        finite(baseline['capture_tcp_base'], (6,))
+        finite([baseline['capture_yaw_deg'], baseline['scale_px_per_mm'],
+                baseline['capture_z_mm'], baseline['angle_deg']], (4,))
+        data['secondary_vision'] = baseline
         atomic_json(self.manifest_path(name), data)
         return data

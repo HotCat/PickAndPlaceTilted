@@ -55,7 +55,7 @@ def test_record_and_teach_use_a_fresh_capture_then_save_under_active_profile():
     try:
         with patch('pcbvision.backtracking_window.load_context', return_value={**scene.context, 'name': 'test'}), \
                 patch('pcbvision.backtracking_window.RobotStudioLink', return_value=scene), \
-                patch('pcbvision.probe_registration.estimate_probe_pose', side_effect=lambda *a: scene.image()):
+                patch('pcbvision.probe_registration.estimate_probe_pose', side_effect=lambda *a, **kw: scene.image()):
             dialog.record.click()
             wait_for(app, lambda: dialog.job is None)
             assert dialog.vision_reference['xyz'][2] == 50.
@@ -108,7 +108,7 @@ def test_alignment_button_waits_reimages_and_reports_measured_success():
                 patch('pcbvision.backtracking_window.RobotStudioLink', return_value=scene), \
                 patch('pcbvision.backtracking_window.AlignmentRunner', side_effect=runner), \
                 patch.object(dialog, 'configure_preview', side_effect=configure), \
-                patch('pcbvision.probe_registration.estimate_probe_pose', side_effect=lambda *a: scene.image()), \
+                patch('pcbvision.probe_registration.estimate_probe_pose', side_effect=lambda *a, **kw: scene.image()), \
                 patch('pcbvision.backtracking_window.QMessageBox.question', return_value=QMessageBox.Yes):
             dialog.align.click()
             wait_for(app, lambda: dialog.job is None)
@@ -156,7 +156,7 @@ def test_vision_first_workflow_persists_target_then_runs_after_reopen(tmp_path):
         with patch('pcbvision.backtracking_window.load_context', side_effect=context), \
                 patch('pcbvision.backtracking_window.RobotStudioLink', return_value=scene), \
                 patch('pcbvision.backtracking_window.AlignmentRunner', side_effect=runner), \
-                patch('pcbvision.probe_registration.estimate_probe_pose', side_effect=lambda *a: scene.image()), \
+                patch('pcbvision.probe_registration.estimate_probe_pose', side_effect=lambda *a, **kw: scene.image()), \
                 patch('pcbvision.backtracking_window.QMessageBox.question', return_value=QMessageBox.Yes):
             dialog = BacktrackingWindow(camera)
             def click(button):
@@ -225,7 +225,7 @@ def test_failed_target_recording_reason_survives_return_and_alignment():
         with patch('pcbvision.backtracking_window.load_context', return_value=context), \
                 patch('pcbvision.backtracking_window.RobotStudioLink', return_value=scene), \
                 patch('pcbvision.backtracking_window.AlignmentRunner', side_effect=runner), \
-                patch('pcbvision.probe_registration.estimate_probe_pose', side_effect=lambda *a: scene.image()), \
+                patch('pcbvision.probe_registration.estimate_probe_pose', side_effect=lambda *a, **kw: scene.image()), \
                 patch('pcbvision.backtracking_window.QMessageBox.question', return_value=QMessageBox.Yes):
             dialog = BacktrackingWindow(camera)
             scene.tcp[0] = 101.
@@ -266,3 +266,86 @@ def test_close_cancels_while_waiting_for_camera_without_orphaning_thread():
             assert not scene.commands
     finally:
         dialog.close(); camera.close(); app.processEvents()
+
+
+def test_combined_button_captures_once_keeps_live_overlay_and_original_actions():
+    import numpy as np
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QMessageBox
+    from pcbvision.backtracking import AlignmentRunner, rotation
+    from test_backtracking import make_offset
+    app = QApplication.instance() or QApplication([])
+    camera = Camera(); scene = camera.scene
+    offset = make_offset(scene, [-28., 4., 12.], 22.)
+    context = dict(scene.context, name='test', pickup_offset=offset)
+    camera._production_store.return_value.load.return_value = dict(backtracking=scene.template, pickup_offset=offset)
+    angle, shift = 12., np.array([6., -3.])
+    scene.point = rotation(angle) @ scene.point + shift; scene.board_angle += angle
+    def runner(*args, **kwargs):
+        return AlignmentRunner(*args, **kwargs, clock=scene.clock, pause=scene.sleep)
+    dialog = None
+    try:
+        with patch('pcbvision.backtracking_window.load_context', return_value=context), \
+                patch('pcbvision.backtracking_window.RobotStudioLink', return_value=scene), \
+                patch('pcbvision.backtracking_window.AlignmentRunner', side_effect=runner), \
+                patch('pcbvision.probe_registration.estimate_probe_pose', side_effect=lambda *a, **kw: scene.image()), \
+                patch('pcbvision.backtracking_window.QMessageBox.question', return_value=QMessageBox.Yes):
+            dialog = BacktrackingWindow(camera)
+            dialog.preview = SimpleNamespace(result='old measurement')
+            assert dialog.combined.isEnabled() and dialog.align.isEnabled() and dialog.apply_offset.isEnabled()
+            dialog.combined.click()
+            assert not dialog.combined.isEnabled() and not dialog.align.isEnabled()
+            wait_for(app, lambda: dialog.job is None)
+            assert camera.frames == 1 and len(scene.commands) == 1
+            np.testing.assert_allclose(scene.tcp, [*(rotation(angle) @ [-28., 4.] + shift), 50.], atol=1e-8)
+            assert dialog.preview.result is None
+            assert 'No post-move image check' in dialog.status.text()
+            assert dialog.combined.isEnabled() and dialog.align.isEnabled() and dialog.apply_offset.isEnabled()
+            assert any('Combined move initial measurement' in call.args[0] for call in camera._message.call_args_list)
+            camera._production_store.return_value.save_backtracking.assert_not_called()
+            camera._production_store.return_value.save_pickup_offset.assert_not_called()
+    finally:
+        if dialog: dialog.close()
+        camera.close(); app.processEvents()
+
+
+def test_secondary_fixture_workflow_teaches_profile_and_runs_without_unrelated_actions():
+    from PySide6.QtWidgets import QMessageBox
+    from pcbvision.backtracking import AlignmentRunner
+    from test_backtracking import secondary_baseline
+    app = QApplication.instance() or QApplication([])
+    camera = Camera(); scene = camera.scene
+    baseline = secondary_baseline(scene)
+    context = dict(scene.context, name='test', secondary_vision=baseline)
+    camera._production_store.return_value.load.return_value = {
+        'backtracking': scene.template, 'secondary_vision': baseline}
+    def runner(*args, **kwargs):
+        return AlignmentRunner(*args, **kwargs, clock=scene.clock, pause=scene.sleep)
+    dialog = None
+    try:
+        with patch('pcbvision.backtracking_window.load_context', return_value=context), \
+                patch('pcbvision.backtracking_window.RobotStudioLink', return_value=scene), \
+                patch('pcbvision.backtracking_window.AlignmentRunner', side_effect=runner), \
+                patch('pcbvision.probe_registration.estimate_probe_pose', side_effect=lambda *a, **kw: baseline), \
+                patch('pcbvision.backtracking_window.QMessageBox.question', return_value=QMessageBox.Yes):
+            dialog = BacktrackingWindow(camera)
+            assert dialog.secondary_teach.isEnabled() and dialog.secondary_correct.isEnabled()
+            dialog.secondary_teach.click()
+            wait_for(app, lambda: dialog.job is None)
+            assert 'baseline saved' in dialog.status.text()
+            saved_name, saved_baseline = camera._production_store.return_value.save_secondary_vision.call_args.args
+            assert saved_name == 'test'
+            assert saved_baseline['workflow'] == 'fixture-relative-to-tcp'
+            assert saved_baseline['baseline_id'] != baseline['baseline_id']
+            assert saved_baseline['capture_xyz'] == [0., 0., 50.]
+            assert not scene.commands
+            dialog.secondary_correct.click()
+            wait_for(app, lambda: dialog.job is None)
+            assert 'below the motion threshold' in dialog.status.text()
+            assert camera.frames == 2
+            assert not scene.commands and scene.stops == 0
+            assert dialog.secondary_teach.isEnabled() and dialog.secondary_correct.isEnabled()
+            assert dialog.align.isEnabled() and dialog.apply_offset.isEnabled() is False
+    finally:
+        if dialog: dialog.close()
+        camera.close(); app.processEvents()

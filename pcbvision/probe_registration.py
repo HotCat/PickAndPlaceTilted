@@ -35,7 +35,7 @@ def _probe_features(board, recipe):
     return features
 
 
-def estimate_probe_pose(frame, board, intrinsics, reference, recipe):
+def estimate_probe_pose(frame, board, intrinsics, reference, recipe, *, partial=False):
     """Estimate center and angle using only saved probe pads and SIFT texture.
 
     Fixture holes remain visualization-only. A fresh frame is undistorted
@@ -48,7 +48,11 @@ def estimate_probe_pose(frame, board, intrinsics, reference, recipe):
     features = _probe_features(board, recipe)
     image = intrinsics.undistort_image(np.asarray(frame))
     gray = image if image.ndim == 2 else cv2.cvtColor(image[:, :, :3], cv2.COLOR_BGR2GRAY)
-    matrix, sift_info = reference.estimate(gray, board)
+    # Transport views may contain only a PCB patch. Keep the normal registration
+    # coverage threshold for initial pickup localization; secondary fixture
+    # matching accepts a smaller spatial footprint but retains SIFT's inlier,
+    # consensus and distinct-feature requirements.
+    matrix, sift_info = reference.estimate(gray, board, min_coverage=.08 if partial else .2)
     scale = float(np.linalg.norm(matrix[:, 0]))
     cad_points = np.asarray([feature.center for feature in features], dtype=np.float64)
     image_points = []

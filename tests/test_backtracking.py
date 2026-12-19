@@ -76,8 +76,121 @@ class Scene:
     def clock(self): return self.t
 
     def runner(self, monkeypatch, **kwargs):
-        monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose', lambda frame, *args: frame)
+        monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose', lambda frame, *args, **kwargs: frame)
         return AlignmentRunner(self.context, self, self.image, clock=self.clock, pause=self.sleep, **kwargs)
+
+
+def secondary_baseline(scene):
+    """Construct the image/TCP transform recorded with a board seated in fixture."""
+    from types import SimpleNamespace
+    scene.context['board'] = SimpleNamespace(outline=[np.array(
+        [[-5., -5.], [5., -5.], [5., 5.], [-5., 5.], [-5., -5.]])])
+    pose = scene.image()
+    x, y = pose['center_px']
+    matrix = [[40., 0., float(x)], [0., 40., float(y)]]
+    return dict(schema=1, workflow='fixture-relative-to-tcp', baseline_id='fixture-1',
+                fingerprint=scene.context['fingerprint'], plane_signature='plane',
+                tool_signature='tool', center_px=[float(x), float(y)],
+                angle_deg=pose['angle_deg'], matrix=matrix, scale_px_per_mm=40.,
+                capture_xyz=[0., 0., 50.], capture_yaw_deg=17.,
+                capture_tcp_base=[0., 0., 50., 0., 0., 17.], capture_z_mm=50., diagnostics={})
+
+
+def test_secondary_fixture_baseline_captures_partial_view_without_motion(monkeypatch):
+    scene = Scene()
+    pose = secondary_baseline(scene)
+    # The detector result is a partial SIFT view; capture mode must request the
+    # lower spatial coverage threshold while retaining the same pose contract.
+    seen = []
+    monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose',
+                        lambda frame, *args, **kwargs: (seen.append(kwargs['partial']) or pose))
+    runner = AlignmentRunner(scene.context, scene, lambda: object(), clock=scene.clock, pause=scene.sleep)
+    saved, result = runner.record_secondary_baseline()
+    assert seen == [True]
+    assert saved['capture_xyz'] == [0., 0., 50.]
+    assert saved['capture_yaw_deg'] == pytest.approx(17.)
+    assert result is pose
+    assert not scene.commands and scene.stops == 0
+
+
+@pytest.mark.parametrize('mirrored', [False, True])
+def test_secondary_correction_composes_carried_board_pose_inverts_relative_transform(monkeypatch, mirrored):
+    scene = Scene(mirrored)
+    baseline = secondary_baseline(scene)
+    # E_fixture is the board pose relative to the TCP at the taught fixture.
+    fixture = np.eye(3)
+    fixture[:2, :2] = rotation(baseline['capture_yaw_deg'])
+    fixture[:2, 2] = baseline['capture_xyz'][:2]
+    e_fixture = np.eye(3)
+    e_fixture[:2, :2] = rotation(scene.board_angle - scene.yaw)
+    e_fixture[:2, 2] = rotation(-scene.yaw) @ scene.point
+
+    # Model a small board slip while it is carried by a displaced TCP. The
+    # desired robot pose is T_fixture * E_fixture * inverse(E_current).
+    current = np.eye(3)
+    current[:2, :2] = rotation(20.)
+    current[:2, 2] = [4., -3.]
+    slip = np.eye(3)
+    slip[:2, :2] = rotation(2.)
+    slip[:2, 2] = [.5, -.3]
+    e_current = e_fixture @ slip
+    board_current = current @ e_current
+    scene.tcp[:] = [*current[:2, 2], 50.]
+    scene.yaw = 20.
+    current_state = scene.state
+    scene.state = lambda: {**current_state(), 'linear_travel_limit_mm': 10.}
+    scene.point = board_current[:2, 2]
+    scene.board_angle = scene.yaw + np.degrees(np.arctan2(e_current[1, 0], e_current[0, 0]))
+    expected = fixture @ e_fixture @ np.linalg.inv(e_current)
+    observed = scene.image()
+    x, y = observed['center_px']
+    observed['matrix'] = [[40., 0., float(x)], [0., 40., float(y)]]
+    observed['diagnostics'] = {'sift_inliers': 24}
+    partial_modes = []
+    monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose',
+                        lambda frame, *args, **kwargs: (partial_modes.append(kwargs['partial']) or frame))
+    runner = AlignmentRunner(scene.context, scene, lambda: observed,
+                             clock=scene.clock, pause=scene.sleep)
+    result = runner.correct_secondary_fixture(baseline)
+    target = np.eye(3)
+    target[:2, :2] = rotation(result['target_yaw_deg'])
+    target[:2, 2] = result['target_xyz'][:2]
+    np.testing.assert_allclose(target, expected, atol=1e-8)
+    assert partial_modes == [True]
+    assert len(scene.commands) == 1 and scene.stops == 0
+    assert scene.commands[0][2]['coordinate_frame'] == 'workpiece'
+    assert scene.commands[0][2]['expected_z_mm'] == 50.
+    assert result['held_z_mm'] == 50. and result['post_checked'] is False
+
+
+@pytest.mark.parametrize('failure', ['fingerprint', 'plane', 'tool', 'scale', 'distance', 'old_studio', 'moved'])
+def test_secondary_correction_rejects_stale_or_unbounded_input_before_move(monkeypatch, failure):
+    scene = Scene()
+    baseline = secondary_baseline(scene)
+    if failure == 'fingerprint': baseline['fingerprint'] = 'stale'
+    if failure == 'plane': baseline['plane_signature'] = 'stale'
+    if failure == 'tool': baseline['tool_signature'] = 'stale'
+    if failure == 'distance': scene.point += [15., 0.]
+    if failure == 'old_studio':
+        scene.state = lambda: {**Scene.state(scene), 'camera_motion_capabilities': []}
+    if failure == 'moved':
+        def moved_detector(frame, *args, **kwargs):
+            scene.tcp[0] += .2
+            return frame
+        monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose', moved_detector)
+    else:
+        observed = scene.image()
+        x, y = observed['center_px']
+        observed['matrix'] = [[40., 0., float(x)], [0., 40., float(y)]]
+        observed['diagnostics'] = {}
+        if failure == 'scale': observed['scale_px_per_mm'] = 45.
+        monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose',
+                            lambda frame, *args, **kwargs: observed)
+    runner = AlignmentRunner(scene.context, scene, lambda: scene.image() if failure == 'moved' else observed,
+                             clock=scene.clock, pause=scene.sleep)
+    with pytest.raises(ValueError):
+        runner.correct_secondary_fixture(baseline)
+    assert not scene.commands and scene.stops == 0
 
 
 @pytest.mark.parametrize('mirrored', [False, True])
@@ -365,7 +478,7 @@ def test_teach_rejects_changed_session(monkeypatch):
 def test_robot_move_during_detection_cannot_report_success(monkeypatch):
     s = Scene()
     runner = s.runner(monkeypatch)
-    def slow_detector(frame, *args):
+    def slow_detector(frame, *args, **kwargs):
         s.tcp[0] += 1.
         return frame
     monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose', slow_detector)
@@ -534,4 +647,85 @@ def test_taught_offset_refuses_old_studio_before_motion(monkeypatch):
     s.state = lambda: dict(original(), camera_motion_capabilities=['coordinated_xy_yaw', 'motion_outcomes'])
     with pytest.raises(ValueError, match='Restart FR3/Cartesian Studio'):
         s.runner(monkeypatch).apply_pickup_offset(make_offset(s))
+    assert not s.commands and s.stops == 0
+
+
+@pytest.mark.parametrize('mirrored', [False, True])
+@pytest.mark.parametrize('angle', [-12., 12.])
+@pytest.mark.parametrize('initial_yaw_delta', [-2., 2.])
+def test_combined_vision_and_nozzle_move_captures_once_and_composes_final_pose(monkeypatch, mirrored, angle, initial_yaw_delta):
+    s = Scene(mirrored)
+    # Start away from the reference XY/yaw so composition cannot accidentally
+    # depend on returning to the pivot or use the pre-alignment yaw for offset.
+    offset = make_offset(s, [-28., 4., 12.], s.ref+5.)
+    shift = np.array([6., -3.])
+    s.point = rotation(angle) @ s.point + shift
+    s.board_angle += angle
+    s.tcp[:] = [1., -2., 50.12]; s.yaw += initial_yaw_delta
+    runner = s.runner(monkeypatch)
+    frames, reports, waits = [], [], []
+    def capture():
+        frames.append(1)
+        assert len(frames) == 1 and not s.commands
+        return s.image()
+    runner.capture = capture
+    runner.report = reports.append
+    runner.pause = lambda duration: (waits.append(duration), s.sleep(duration))
+    result = runner.align_and_apply_pickup_offset(offset)
+    np.testing.assert_allclose(s.tcp, [*(rotation(angle) @ [-28., 4.] + shift), 50.12], atol=1e-8)
+    assert s.yaw == pytest.approx(s.ref+angle+5.)
+    assert len(s.commands) == len(frames) == len(reports) == 1
+    assert result['steps'] == 1 and result['post_checked'] is False
+    assert 'result' not in result  # no stale detection presented as a final one
+    assert .3 not in waits and s.stops == 0
+    assert s.commands[0][2]['motion_kind'] == 'taught_nozzle_offset'
+    assert s.commands[0][2]['require_capture_pose']
+
+
+@pytest.mark.parametrize('failure', ['z', 'fingerprint', 'template', 'tool', 'scale', 'range', 'total_xy', 'total_yaw', 'old_studio', 'moved'])
+def test_combined_move_refuses_invalid_inputs_without_dispatch(monkeypatch, failure):
+    s = Scene(); offset = make_offset(s)
+    runner = s.runner(monkeypatch)
+    if failure == 'z': s.tcp[2] = 51.
+    if failure == 'fingerprint': s.context['fingerprint'] = 'changed'
+    if failure == 'template': offset['template_id'] = 'changed'
+    if failure == 'tool':
+        original = s.state
+        s.state = lambda: dict(original(), tool_signature='changed')
+    if failure == 'scale':
+        runner.capture = lambda: dict(s.image(), scale_px_per_mm=45.)
+    if failure == 'range': s.point += [21., 0.]
+    if failure == 'total_xy':
+        offset = make_offset(s, [95., 0., 12.], s.ref)
+        s.point += [10., 0.]
+    if failure == 'total_yaw':
+        offset = make_offset(s, [5., 0., 12.], s.ref+15.)
+        s.point = rotation(10.) @ s.point; s.board_angle += 10.
+    if failure == 'old_studio':
+        original = s.state
+        s.state = lambda: dict(original(), camera_motion_capabilities=[])
+    if failure == 'moved': runner.report = lambda _: s.tcp.__setitem__(0, 1.)
+    with pytest.raises(ValueError): runner.align_and_apply_pickup_offset(offset)
+    assert not s.commands and s.stops == 0
+
+
+def test_combined_move_cancels_before_dispatch_and_stops_on_ambiguous_failure(monkeypatch):
+    s = Scene(); runner = s.runner(monkeypatch)
+    runner.report = lambda _: runner.cancel.set()
+    with pytest.raises(ValueError, match='cancelled'):
+        runner.align_and_apply_pickup_offset(make_offset(s))
+    assert not s.commands and s.stops == 0
+    runner = s.runner(monkeypatch)
+    def timeout(*args, **kwargs):
+        raise TimeoutError('ambiguous dispatch')
+    s.move_relative = timeout
+    with pytest.raises(TimeoutError): runner.align_and_apply_pickup_offset(make_offset(s))
+    assert s.stops == 1
+
+
+def test_combined_cancelled_displacements_are_noop(monkeypatch):
+    s = Scene(); s.point += [8., -4.]
+    offset = make_offset(s, [-8., 4., 12.], s.ref)
+    result = s.runner(monkeypatch).align_and_apply_pickup_offset(offset)
+    assert result['skipped'] and not result['post_checked'] and result['steps'] == 0
     assert not s.commands and s.stops == 0

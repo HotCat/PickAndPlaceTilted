@@ -144,3 +144,29 @@ def test_backtracking_template_survives_profile_save_and_save_as(tmp_path):
     assert 'pickup_offset' not in reopened.load('A')
     with pytest.raises(ValueError, match='Record nozzle target'):
         reopened.save_pickup_offset('A', offset)
+
+
+def test_secondary_fixture_baseline_survives_profile_overwrite(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from test_backtracking import Scene, secondary_baseline
+    store = ProductionProfileStore(tmp_path/'profiles')
+    sources = {}
+    for key, suffix in [('cad', '.dxf'), ('intrinsics', '.json'), ('sift', '.npz')]:
+        path = tmp_path/f'{key}{suffix}'; path.write_bytes(b'fixture'); sources[key] = path
+    kwargs = dict(camera_identity={'backend': 'mindvision', 'serial': 'SN'},
+                  parameters=camera_parameters(), image_size=(1600, 1200),
+                  board_layer='BOARD', sources=sources, anchor_recipe=anchor_recipe())
+    store.save('Fixture', **kwargs)
+    scene = Scene()
+    template = dict(scene.template)
+    store.save_backtracking('Fixture', template)
+    outline = [np.array([[-5., -5.], [5., -5.], [5., 5.], [-5., 5.], [-5., -5.]])]
+    monkeypatch.setattr('pcbvision.cad.load_board', lambda *_args, **_kwargs: SimpleNamespace(outline=outline))
+    baseline = secondary_baseline(scene)
+    store.save_secondary_vision('Fixture', baseline)
+    assert store.load('Fixture')['secondary_vision'] == baseline
+    store.save('Fixture', **kwargs, overwrite=True)
+    reopened = ProductionProfileStore(tmp_path/'profiles')
+    assert reopened.load('Fixture')['secondary_vision'] == baseline
+    assert reopened.load('Fixture')['backtracking'] == template

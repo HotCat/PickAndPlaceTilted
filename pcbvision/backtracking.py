@@ -176,7 +176,8 @@ def load_context(store, name, camera_identity, camera_parameters):
     fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True, allow_nan=False).encode()).hexdigest()
     return dict(name=name, planar=planar, board=board, reference=reference, recipe=recipe,
                 intrinsics=intrinsics, fingerprint=fingerprint, template=data.get('backtracking'),
-                pickup_offset=data.get('pickup_offset'))
+                pickup_offset=data.get('pickup_offset'),
+                secondary_vision=data.get('secondary_vision'))
 
 
 def robot_pose(state):
@@ -223,6 +224,42 @@ def validate_pickup_offset(offset, template):
                          f'(ΔX {delta[0]:+.3f}, ΔY {delta[1]:+.3f}), yaw {dyaw:+.3f}° '
                          'exceeds the taught-offset limit (100 mm total XY / ±20° yaw)')
     return offset
+
+
+def validate_secondary_baseline(baseline, context):
+    """Validate the fixture pose and camera-relative PCB image transform."""
+    template = context.get('template') or {}
+    if (not isinstance(baseline, dict) or baseline.get('schema') != 1 or
+            baseline.get('workflow') != 'fixture-relative-to-tcp' or
+            baseline.get('fingerprint') != context.get('fingerprint') or
+            template.get('fingerprint') != context.get('fingerprint') or
+            baseline.get('plane_signature') != context['planar'].get('plane_signature') or
+            template.get('plane_signature') != context['planar'].get('plane_signature') or
+            baseline.get('tool_signature') != template.get('tool_signature')):
+        raise ValueError('Teach the fixture baseline for the current production calibration, plane and TCP')
+    from .pose_estimation import outline_centroid
+    from .registration import project
+    matrix = finite(baseline.get('matrix'), (2, 3))
+    center = finite(baseline.get('center_px'), (2,))
+    xyz = finite(baseline.get('capture_xyz'), (3,))
+    tcp = finite(baseline.get('capture_tcp_base'), (6,))
+    yaw, scale, angle, capture_z = finite(
+        [baseline.get('capture_yaw_deg'), baseline.get('scale_px_per_mm'),
+         baseline.get('angle_deg'), baseline.get('capture_z_mm')], (4,))
+    if scale <= 0. or abs(np.linalg.det(matrix[:, :2])) < 1e-9:
+        raise ValueError('Fixture baseline image transform is invalid')
+    expected_center = project(np.asarray([outline_centroid(context['board'].outline)]), matrix)[0]
+    if not np.allclose(center, expected_center, atol=1e-4, rtol=0):
+        raise ValueError('Fixture baseline center does not match its saved image transform')
+    if not baseline.get('baseline_id'):
+        raise ValueError('Fixture baseline identity is missing')
+    # capture_xyz is in the selected workpiece frame while capture_tcp_base is
+    # in the robot base frame, so comparing their translations is meaningless.
+    # The persisted base pose is retained as an auditable teaching record; the
+    # plane signature and verified tool signature bind it to this calibration.
+    if abs(xyz[2]-capture_z) > .01:
+        raise ValueError('Fixture baseline TCP position is inconsistent')
+    return baseline
 
 
 def build_pickup_offset(template, state, fingerprint, planar):
@@ -286,30 +323,154 @@ class AlignmentRunner:
         if self.cancel.is_set():
             raise ValueError('Backtracking cancelled')
 
-    def state(self, motion=False):
+    def state(self, motion=False, *, capture_height=True):
         self.check_cancel()
         state = self.link.state()
-        validate_state(state, self.planar, motion=motion, token=self.token, tool=self.tool)
+        validate_state(state, self.planar, capture_height=capture_height,
+                       motion=motion, token=self.token, tool=self.tool)
         return state
 
-    def observe(self, motion=False):
+    def observe(self, motion=False, *, partial=False, capture_height=True):
         from .probe_registration import estimate_probe_pose
-        before = self.state(motion)
+        before = self.state(motion, capture_height=capture_height)
         frame = self.capture()
-        after = self.state(motion)
+        after = self.state(motion, capture_height=capture_height)
         p0, y0 = robot_pose(before); p1, y1 = robot_pose(after)
         if np.linalg.norm(p1-p0) > .05 or abs(wrapped(y1-y0)) > .1:
             raise ValueError('Robot moved during camera exposure; discard this frame')
         result = estimate_probe_pose(frame, self.context['board'], self.context['intrinsics'],
-                                    self.context['reference'], self.context['recipe'])
+                                    self.context['reference'], self.context['recipe'], partial=partial)
         # Registration can take longer than exposure. Recheck before reporting
         # convergence as well as before movement: a stale image must never
         # produce an "aligned" result after somebody has jogged the robot.
-        measured = self.state(motion)
+        measured = self.state(motion, capture_height=capture_height)
         p2, y2 = robot_pose(measured)
         if np.linalg.norm(p2-p1) > .05 or abs(wrapped(y2-y1)) > .1:
             raise ValueError('Robot moved during registration; discard this image result')
         return result, measured
+
+    def record_secondary_baseline(self):
+        """Capture the desired fixture placement and its absolute TCP pose."""
+        template = self.context.get('template')
+        if not template:
+            raise ValueError('Save the production PCB/SIFT/probe recipe before teaching a fixture baseline')
+        template_identity(template)
+        if (template.get('fingerprint') != self.context.get('fingerprint') or
+                template.get('plane_signature') != self.planar.get('plane_signature')):
+            raise ValueError('Teach the primary PCB template for the current production calibration first')
+        state = self.state(capture_height=False)
+        self.token, self.tool = state.get('token'), state.get('tool_signature')
+        # The fixture view may intentionally contain only the patch of PCB
+        # visible beside the nozzle. Use the detector's partial-view mode here
+        # as well as during transport; its inlier/consensus gates still apply.
+        result, state = self.observe(partial=True, capture_height=False)
+        xyz, yaw = robot_pose(state)
+        baseline = dict(schema=1, workflow='fixture-relative-to-tcp', baseline_id=uuid.uuid4().hex,
+                        fingerprint=self.context['fingerprint'],
+                        plane_signature=self.planar['plane_signature'], tool_signature=self.tool,
+                        center_px=np.asarray(result['center_px'], dtype=float).tolist(),
+                        angle_deg=float(result['angle_deg']), matrix=np.asarray(result['matrix'], dtype=float).tolist(),
+                        scale_px_per_mm=float(result['scale_px_per_mm']),
+                        capture_xyz=xyz.tolist(), capture_yaw_deg=float(yaw),
+                        capture_tcp_base=finite(state['tcp'], (6,)).tolist(),
+                        capture_z_mm=float(xyz[2]), diagnostics=dict(result.get('diagnostics') or {}))
+        validate_secondary_baseline(baseline, self.context)
+        return baseline, result
+
+    def correct_secondary_fixture(self, baseline):
+        """Move a carried PCB to the taught fixture pose with one visual correction.
+
+        The estimated relative transform is treated as a camera pose change that
+        would align a stationary PCB to the fixture image. For a PCB rigidly
+        carried by the TCP, invert that transform and compose it with the saved
+        fixture TCP pose. The command changes plane X/Y/yaw together and holds
+        the current Z. There is intentionally no post-move image iteration.
+        """
+        validate_secondary_baseline(baseline, self.context)
+        state = self.state(motion=True, capture_height=False)
+        self.token, self.tool = state['token'], baseline['tool_signature']
+        xyz, yaw = validate_state(state, self.planar, capture_height=False,
+                                  motion=True, tool=self.tool)
+        required = {'coordinated_xy_yaw', 'motion_outcomes'}
+        if not required.issubset(state.get('camera_motion_capabilities') or []):
+            raise ValueError('Restart FR3/Cartesian Studio for coordinated secondary correction, then reconnect')
+        result, captured = self.observe(motion=True, partial=True, capture_height=False)
+        current_xyz, current_yaw = robot_pose(captured)
+        scales = finite([result['scale_px_per_mm'], baseline['scale_px_per_mm']], (2,))
+        if np.any(scales <= 0.) or abs(scales[0]/scales[1]-1.) > .05:
+            raise ValueError('Secondary PCB scale differs from the fixture baseline by more than 5%; check camera height')
+        target = dict(center_px=baseline['center_px'], angle_deg=baseline['angle_deg'])
+        measured = dict(center_px=result['center_px'], angle_deg=result['angle_deg'])
+        virtual = correction(self.planar, target, measured, current_yaw)
+        # T_virtual is the hypothetical camera pose that would see the current
+        # stationary PCB as in the fixture. C maps current TCP pose to T_virtual.
+        current_transform = np.eye(3)
+        current_transform[:2, :2] = rotation(current_yaw)
+        current_transform[:2, 2] = current_xyz[:2]
+        virtual_transform = np.eye(3)
+        virtual_transform[:2, :2] = rotation(current_yaw + virtual['yaw_deg'])
+        virtual_transform[:2, 2] = current_xyz[:2] + finite(virtual['xy_mm'], (2,))
+        relative_camera = np.linalg.inv(current_transform) @ virtual_transform
+        fixture_tcp = np.eye(3)
+        fixture_tcp[:2, :2] = rotation(baseline['capture_yaw_deg'])
+        fixture_tcp[:2, 2] = finite(baseline['capture_xyz'], (3,))[:2]
+        target_transform = fixture_tcp @ np.linalg.inv(relative_camera)
+        target_yaw = math.degrees(math.atan2(target_transform[1, 0], target_transform[0, 0]))
+        target_xyz = current_xyz.copy()
+        target_xyz[:2] = target_transform[:2, 2]
+        move_xy = target_xyz[:2] - current_xyz[:2]
+        move_yaw = wrapped(target_yaw-current_yaw)
+        distance = float(np.linalg.norm(move_xy))
+        # Use the limits from the post-capture state, matching the state token
+        # and TCP pose that will be sent with this command.
+        linear_cap = min(10., float(captured['linear_travel_limit_mm']))
+        rotation_cap = min(10., float(captured['rotation_travel_limit_deg']))
+        if linear_cap < .05 or rotation_cap < .1:
+            raise ValueError('Increase the shared linear and rotation travel limits in FR3 Studio')
+        if distance > linear_cap+1e-5 or abs(move_yaw) > rotation_cap+1e-5:
+            raise ValueError(f'Secondary fixture correction is {distance:.3f} mm / {move_yaw:+.3f}°; '
+                             f'current single-move limits are {linear_cap:.3f} mm / ±{rotation_cap:.3f}°; '
+                             'reposition closer or adjust the reviewed Studio travel limits')
+        self.report(dict(result=result, iteration=0,
+                         center_error_mm=virtual['center_error_mm'],
+                         angle_error_deg=virtual['angle_error_deg'],
+                         xy_mm=move_xy.tolist(), yaw_deg=move_yaw,
+                         label='secondary fixture correction (partial-board image)'))
+        if distance < .05 and abs(move_yaw) <= 1e-4:
+            return dict(skipped=True, steps=0, target_xyz=target_xyz.tolist(),
+                        target_yaw_deg=target_yaw, held_z_mm=float(current_xyz[2]),
+                        applied_xy_mm=move_xy.tolist(), applied_yaw_deg=move_yaw,
+                        center_error_mm=virtual['center_error_mm'],
+                        yaw_error_deg=virtual['angle_error_deg'], post_checked=False)
+        latest = self.state(motion=True, capture_height=False)
+        latest_xyz, latest_yaw = robot_pose(latest)
+        if (np.linalg.norm(latest_xyz-current_xyz) > .05 or
+                abs(wrapped(latest_yaw-current_yaw)) > .1):
+            raise ValueError('Robot moved after secondary image capture; capture a new frame')
+        if (distance > min(10., float(latest['linear_travel_limit_mm']))+1e-5 or
+                abs(move_yaw) > min(10., float(latest['rotation_travel_limit_deg']))+1e-5):
+            raise ValueError('FR3 Studio travel limits changed after the secondary image capture; retry after reviewing them')
+        try:
+            self.check_cancel()
+            self.motion_in_flight = True
+            response = self.link.move_relative(
+                captured, *move_xy, expected_z_mm=float(current_xyz[2]), z_tolerance_mm=.5,
+                yaw_delta_deg=move_yaw, require_capture_pose=True,
+                coordinate_frame='workpiece')
+            self.wait_move(captured, target_xyz, target_yaw, response.get('motion_id'),
+                           settle=False, expected_z_mm=float(current_xyz[2]))
+            return dict(skipped=False, steps=1, target_xyz=target_xyz.tolist(),
+                        target_yaw_deg=target_yaw, held_z_mm=float(current_xyz[2]),
+                        applied_xy_mm=move_xy.tolist(), applied_yaw_deg=move_yaw,
+                        center_error_mm=virtual['center_error_mm'],
+                        yaw_error_deg=virtual['angle_error_deg'], post_checked=False)
+        except Exception as exc:
+            if self.motion_in_flight:
+                try:
+                    self.link.stop()
+                except Exception as stop_error:
+                    raise RuntimeError(f'{exc}; STOP request failed: {stop_error}. Use the physical stop.') from stop_error
+            raise
 
     def record_vision_reference(self):
         state = self.state()
@@ -407,8 +568,84 @@ class AlignmentRunner:
                     raise RuntimeError(f'{exc}; STOP request failed: {stop_error}. Use the physical stop.') from exc
             raise
 
-    def wait_move(self, before, target_xyz, target_yaw, motion_id=None):
+    def align_and_apply_pickup_offset(self, offset):
+        """Compose one image correction with the taught nozzle transform.
+
+        The virtual aligned pose is never commanded. Its yaw rotates the taught
+        XY vector before adding it to the image correction. Only the resulting
+        nozzle pose is sent; arrival is checked using robot feedback, with no
+        post-move image, convergence loop, or rolling-shutter settling delay.
+        """
+        template = self.context.get('template')
+        validate_pickup_offset(offset, template)
+        if offset['fingerprint'] != self.context['fingerprint']:
+            raise ValueError('Teach a nozzle target for the current production calibration first')
+        state = self.state(motion=True)
+        self.token, self.tool = state['token'], offset['tool_signature']
+        validate_state(state, self.planar, motion=True, tool=self.tool)
+        if not {'single_nozzle_offset', 'motion_outcomes'}.issubset(
+                state.get('camera_motion_capabilities') or []):
+            raise ValueError('Restart FR3/Cartesian Studio for single-move nozzle offsets, then reconnect')
+        capture_z = float(self.planar['calibration']['calibration_z_mm'])
+        if abs(offset['capture_z_mm']-capture_z) > .01:
+            raise ValueError('Pickup offset vision Z differs from the current planar calibration')
+        result, captured = self.observe(motion=True)
+        xyz, yaw = robot_pose(captured)
+        scale = finite([result['scale_px_per_mm'], template['scale_px_per_mm']], (2,))
+        if np.any(scale <= 0.) or abs(scale[0]/scale[1]-1.) > .05:
+            raise ValueError('PCB scale differs from template by more than 5%; check height and detection')
+        correction_delta = correction(self.planar, template, result, yaw)
+        vision_xy = finite(correction_delta['xy_mm'], (2,))
+        vision_yaw = correction_delta['yaw_deg']
+        self.report(dict(result=result, iteration=0, **correction_delta))
+        if np.max(np.abs(vision_xy)) > 20.00001 or abs(vision_yaw) > 20.00001:
+            raise ValueError('PCB correction is outside the ±20 mm XY / ±20° yaw capture range')
+        aligned_yaw = yaw + vision_yaw
+        nozzle_xy = rotation(wrapped(aligned_yaw-offset['from_yaw_deg'])) @ finite(
+            [offset['dx_mm'], offset['dy_mm']], (2,))
+        move_xy = vision_xy + nozzle_xy
+        move_yaw = wrapped(vision_yaw + offset['yaw_delta_deg'])
+        # Individual transforms can be valid but their sum too large. Never
+        # clip or split the requested combined move: reject before dispatch.
+        if np.linalg.norm(move_xy) > 100. or abs(move_yaw) > 20.:
+            raise ValueError(f'Combined move is {np.linalg.norm(move_xy):.3f} mm XY / '
+                             f'{move_yaw:+.3f}° yaw; exceeds the single-move 100 mm / ±20° limit')
+        current = self.state(motion=True)
+        now_xyz, now_yaw = robot_pose(current)
+        if np.linalg.norm(now_xyz-xyz) > .05 or abs(wrapped(now_yaw-yaw)) > .1:
+            raise ValueError('Robot moved after capture; start the combined move again')
+        target_xyz = xyz + np.r_[move_xy, 0.]
+        target_yaw = yaw + move_yaw
+        summary = dict(target_xyz=target_xyz.tolist(), target_yaw_deg=float(target_yaw),
+                       held_z_mm=float(xyz[2]), vision_xy_mm=vision_xy.tolist(),
+                       vision_yaw_deg=float(vision_yaw), applied_xy_mm=move_xy.tolist(),
+                       applied_yaw_deg=float(move_yaw), post_checked=False,
+                       initial_center_error_mm=correction_delta['center_error_mm'],
+                       initial_yaw_error_deg=correction_delta['angle_error_deg'])
+        if np.linalg.norm(move_xy) < .05 and abs(move_yaw) <= 1e-4:
+            return dict(summary, skipped=True, steps=0)
+        try:
+            self.check_cancel()
+            self.motion_in_flight = True
+            response = self.link.move_relative(
+                captured, *move_xy, expected_z_mm=capture_z, z_tolerance_mm=.5,
+                yaw_delta_deg=move_yaw, require_capture_pose=True,
+                coordinate_frame='workpiece', motion_kind='taught_nozzle_offset')
+            self.wait_move(captured, target_xyz, target_yaw, response.get('motion_id'), settle=False)
+            return dict(summary, steps=1)
+        except Exception as exc:
+            if self.motion_in_flight:
+                try:
+                    self.link.stop()
+                except Exception as stop_error:
+                    raise RuntimeError(f'{exc}; STOP request failed: {stop_error}. Use the physical stop.') from exc
+            raise
+
+    def wait_move(self, before, target_xyz, target_yaw, motion_id=None, *, settle=True,
+                  expected_z_mm=None):
         deadline, stable, previous_feedback = self.clock()+45., 0, before['feedback_time']
+        if expected_z_mm is None:
+            expected_z_mm = self.planar['calibration']['calibration_z_mm']
         while self.clock() < deadline:
             self.check_cancel()
             self.pause(.15)
@@ -425,8 +662,8 @@ class AlignmentRunner:
                     state.get('tool_signature') != self.tool):
                 raise ValueError('Robot feedback/session/calibration changed during correction')
             xyz, yaw = robot_pose(state)
-            if abs(xyz[2]-self.planar['calibration']['calibration_z_mm']) > .5:
-                raise ValueError('Capture Z changed during correction')
+            if abs(xyz[2]-expected_z_mm) > .5:
+                raise ValueError(f'Workpiece Z changed during correction (expected {expected_z_mm:.3f} mm)')
             arrived = (state.get('motion_ready') and np.linalg.norm(xyz-target_xyz) <= .1 and
                        abs(wrapped(yaw-target_yaw)) <= .15)
             if state['feedback_time'] != previous_feedback:
@@ -434,7 +671,8 @@ class AlignmentRunner:
                 previous_feedback = state['feedback_time']
             if stable >= 3:
                 self.motion_in_flight = False
-                self.pause(.3)  # rolling shutter: expose only after settled feedback
+                if settle:
+                    self.pause(.3)  # rolling shutter: expose only after settled feedback
                 return
         raise ValueError('Correction did not reach its target within 45 seconds')
 

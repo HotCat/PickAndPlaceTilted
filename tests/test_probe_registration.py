@@ -29,7 +29,7 @@ def test_profile_probe_registration_returns_center_and_contour_overlay():
         def undistort_image(self, image): return image.copy()
 
     class Reference:
-        def estimate(self, _gray, _board):
+        def estimate(self, _gray, _board, **_kwargs):
             return matrix, {'sift_inliers': 30, 'sift_rms_px': .4}
 
     result = estimate_probe_pose(np.full((120, 140), 127, np.uint8), board,

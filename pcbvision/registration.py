@@ -117,7 +117,7 @@ class SIFTReference:
         result.validate_board(board)
         return result
 
-    def estimate(self, image, board):
+    def estimate(self, image, board, *, min_coverage=.2):
         self.validate_board(board)
         factor = min(1., 960. / max(image.shape))
         search = (cv2.resize(image, (round(image.shape[1] * factor), round(image.shape[0] * factor)),
@@ -149,8 +149,11 @@ class SIFTReference:
         ref_outline = project(np.concatenate(board.outline), self.cad_to_reference)
         span = np.ptp(ref_outline, axis=0)
         coverage = np.ptp(source[inliers], axis=0) / np.maximum(span, 1)
-        if np.min(coverage) < .2:
-            raise ValueError("SIFT inliers occupy too small an area of the PCB")
+        if not 0. <= min_coverage <= .2:
+            raise ValueError('Minimum SIFT coverage must be between 0 and 0.2')
+        if np.min(coverage) < min_coverage:
+            raise ValueError(f"SIFT inliers occupy too small an area of the PCB "
+                             f"({np.min(coverage):.3f} < {min_coverage:.3f})")
         relative_scale = np.linalg.norm(transform[:, 0])
         # The camera may be moved substantially while the operator aims the
         # TCP.  A 5 MP live view in particular can make the same board appear
