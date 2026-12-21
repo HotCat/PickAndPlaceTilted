@@ -1161,7 +1161,8 @@ class MainWindow(QMainWindow):
 
     def completed(self, method, state):
         previously_applied = self.tool_applied
-        self.state, self.state_time = state, time.monotonic()
+        self.state = state
+        self.state_time = float(state.get('feedback_received_at', time.monotonic()))
         self.tool_applied = bool(state.get('tcp_verified') and self.tool_result
                                  and self.source == self.backend_name()
                                  and state['tool'] == self.slot.value()
@@ -1209,8 +1210,20 @@ class MainWindow(QMainWindow):
             kind, self.demo_pending = self.demo_pending, None
             self.capture(kind)
         elif method in ('move', 'move_blended_route'):
-            if method == 'move' and self.camera_motion and self.camera_motion['status'] == 'pending':
-                self.camera_motion = dict(self.camera_motion, status='completed')
+            vertical_camera_move = bool(method == 'move' and self.camera_motion and
+                self.camera_motion.get('status') == 'pending' and self.camera_motion.get('kind') == 'relative_z')
+            if (self.camera_motion and self.camera_motion['status'] == 'pending' and
+                    (method == 'move' or self.camera_motion.get('kind') == 'blended_route')):
+                # Couple the matching completion with this worker's final
+                # feedback, so camera cycles need not wait for extra idle polls.
+                self.camera_motion = dict(self.camera_motion, status='completed',
+                                          feedback_time=self.state_time)
+            if vertical_camera_move:
+                # Maintain the attitude actually held by the completed Z move,
+                # rather than restoring an older yaw lock on the next segment.
+                self.orientation = list(state['tcp'][3:])
+                self.saved_orientation = list(self.orientation)
+                self.orientation_label.setText(' / '.join(f'{v:.2f}°' for v in self.orientation))
             if method == 'move' and self.orientation_alignment_pending:
                 self.orientation_alignment_pending = False
                 self.orientation = list(state['tcp'][3:])
@@ -1274,14 +1287,31 @@ class MainWindow(QMainWindow):
                 plane_xyz = plane.from_base(state['tcp'][:3])
         real = self.connected and not self.client.simulation
         safe = bool(fresh and state.get('safe') and not any(state.get('errors', [])))
-        controller_ready = bool(real and fresh and safe and state.get('enabled') and
-            state.get('stopped') and state.get('program_stopped') and state.get('mode') == 1 and
-            state.get('user') == 0 and self.tool_applied and self.orientation is not None and
-            plane is not None and plane.reference == 'robot_base' and not self.client.busy)
+        # Publish the exact failed gates, including worker ownership. A stopped
+        # TCP can still have a pending MoveL awaiting its tighter endpoint check.
+        feedback = state or {}
+        capture_blockers = [reason for passed, reason in (
+            (real, 'connect the real robot'),
+            (fresh, 'wait for fresh controller feedback'),
+            (safe, 'controller safety/fault state is not ready'),
+            (feedback.get('enabled'), 'enable the controller'),
+            (feedback.get('stopped'), 'wait for TCP motion to stop'),
+            (feedback.get('program_stopped'), 'wait for the controller program to stop'),
+            (feedback.get('mode') == 1, 'select controller manual mode'),
+            (feedback.get('user') == 0, 'select controller base workpiece 0'),
+            (self.tool_applied, 'verify the calibrated TCP'),
+            (self.orientation is not None, 'align and lock TCP orientation'),
+            (plane is not None and plane.reference == 'robot_base', 'select a calibrated base-frame plane'),
+            (not self.client.busy, 'wait for the current Studio command to finish'),
+        ) if not passed]
+        controller_ready = not capture_blockers
         camera_focus_authorized = bool(self.isActiveWindow() or self.camera_unfocused_motion.isChecked())
         return dict(protocol=1, available=controller_ready, capture_ready=controller_ready,
+            capture_blockers=capture_blockers,
             camera_motion_capabilities=['coordinated_xy_yaw', 'motion_outcomes', 'planar_yaw_pivot_return',
-                                        'single_nozzle_offset'],
+                                        'single_nozzle_offset', 'blended_transport_route',
+                                        'camera_orientation_alignment', 'configurable_vision_return',
+                                        'configurable_transport_limit'],
             camera_motion=dict(self.camera_motion) if self.camera_motion else None,
             motion_ready=bool(controller_ready and self.arm.isChecked() and self.axes_verified.isChecked()
                               and camera_focus_authorized),
@@ -1327,13 +1357,48 @@ class MainWindow(QMainWindow):
                 if (np.linalg.norm(measured[:3]-expected[:3]) > .05 or
                         np.max(np.abs((measured[3:]-expected[3:]+180.) % 360.-180.)) > .1):
                     raise ValueError('TCP moved since camera capture; acquire a new image')
+            if request.get('action') == 'blended_route':
+                if 'blended_transport_route' not in snapshot['camera_motion_capabilities']:
+                    raise ValueError('Restart FR3 Studio to load blended transport-route support')
+                poses = request.get('poses')
+                speed = float(request.get('speed', 0.))
+                blend_radius = float(request.get('blend_radius', 10.))
+                segment_limit = float(request.get('segment_limit_mm', 100.))
+                if not math.isfinite(segment_limit) or not 1. <= segment_limit <= 1000.:
+                    raise ValueError('Transport segment travel limit must be between 1 and 1000 mm')
+                if (not isinstance(poses, list) or not poses or len(poses) > 48 or
+                        not math.isfinite(speed) or not 0. < speed <= 100. or
+                        not math.isfinite(blend_radius) or not 0. <= blend_radius <= 25.):
+                    raise ValueError('Transport route needs 1–48 poses, speed in (0, 100]%, and blend radius in [0, 25] mm')
+                # Check every segment before queueing; the worker repeats this
+                # with live TCP feedback before any IK or MoveL dispatch.
+                previous = snapshot['tcp']
+                for pose in poses:
+                    previous = checked_sequence_target(previous, pose, max_distance=segment_limit)
+                options = {} if segment_limit == 100. else {'segment_limit_mm': segment_limit}
+                if not self.client.call('move_blended_route', dict(
+                        plane=asdict(self.current_plane()), poses=poses, bounds=self.limits(),
+                        speed=speed, blend_radius=blend_radius, **options)):
+                    raise ValueError('FR3 Studio could not queue the blended transport route')
+                self.accept_camera_motion(future, message='Blended camera transport route accepted',
+                                          route_points=len(poses), kind='blended_route')
+                return
             if 'target_plane_xyz' in request:
                 target_plane = [float(value) for value in request['target_plane_xyz']]
                 if len(target_plane) != 3 or not all(map(math.isfinite, target_plane)):
                     raise ValueError('Absolute workpiece-plane target must contain three finite XYZ values')
                 distance = math.dist(snapshot['plane_xyz'], target_plane)
-                if distance < .05 or distance > 100.:
-                    raise ValueError(f'Yaw pivot target distance {distance:.2f} mm is outside the single-move limit (0.05–100 mm); reposition closer and retry')
+                orientation_only = request.get('orientation_only') is True
+                return_limit = request.get('return_travel_limit_mm')
+                limit = 100. if return_limit is None else float(return_limit)
+                if (not math.isfinite(limit) or not 1. <= limit <= 1000. or
+                        (return_limit is not None and (orientation_only or request.get('target_rpy') is None))):
+                    raise ValueError('Return travel limit requires a reviewed full TCP target and a value of 1–1000 mm')
+                if orientation_only and request.get('target_rpy') is None:
+                    raise ValueError('Orientation-only move requires a reviewed target TCP orientation')
+                if ((not orientation_only and distance < .05) or distance > (0.05 if orientation_only else limit)):
+                    raise ValueError('Orientation-only alignment must preserve the live TCP position' if orientation_only else
+                                     f'Yaw pivot target distance {distance:.2f} mm is outside the single-move limit (0.05–{limit:g} mm); adjust the return limit or reposition closer')
                 plane = self.current_plane()
                 target = plane.to_base(target_plane) if self.motion_frame.currentIndex() == 1 else target_plane
                 target_rpy = request.get('target_rpy')
@@ -1345,12 +1410,17 @@ class MainWindow(QMainWindow):
                     angle = math.degrees(math.acos(float(np.clip((np.trace(delta_rotation)-1.)/2., -1., 1.))))
                     if angle > 20.:
                         raise ValueError('Reviewed yaw-pivot return orientation change exceeds 20 degrees')
-                    if not self.send_move(target, jog=False, orientation=target_rpy, reviewed_pose=True):
+                    options = {} if return_limit is None else {'return_travel_limit_mm': limit}
+                    if not self.send_move(target, jog=False, orientation=target_rpy, reviewed_pose=True, **options):
                         raise ValueError('FR3 Studio did not accept the reviewed pickup TCP target')
-                    self.yaw_pivot_return_pending = True
+                    if orientation_only:
+                        self.orientation_alignment_pending = True
+                    else:
+                        self.yaw_pivot_return_pending = True
                     self.orientation = list(target_rpy)
                     self.saved_orientation = list(target_rpy)
-                    self.accept_camera_motion(future, message='Reviewed pickup TCP pose accepted by FR3 Studio',
+                    self.accept_camera_motion(future, message=('TCP perpendicular orientation accepted by FR3 Studio'
+                                          if orientation_only else 'Reviewed pickup TCP pose accepted by FR3 Studio'),
                                               target_plane_xyz=target_plane, target_rpy=target_rpy)
                 else:
                     if not self.send_move(target, jog=False):
@@ -1432,6 +1502,24 @@ class MainWindow(QMainWindow):
                 self.accept_camera_motion(future, message='Coordinated camera XY/yaw move accepted by FR3 Studio',
                                           target_plane_xyz=plane_target, yaw_delta_deg=yaw_delta)
                 return
+            if (coordinate_frame == 'workpiece' and request.get('expected_tcp') is not None and
+                    expected_z is not None and abs(dx) <= 1e-9 and abs(dy) <= 1e-9 and abs(dz) >= .05):
+                # A camera ascent/descent is a pure translation. Using the
+                # historical orientation lock here can silently command a yaw
+                # correction that the camera's vertical-path guard then stops.
+                orientation = list(snapshot['tcp_rpy'])
+                if self.orientation is None:
+                    raise ValueError('Align and lock TCP orientation before relative Z motion')
+                difference = rotation(orientation).T @ rotation(self.orientation)
+                angle = math.degrees(math.acos(float(np.clip((np.trace(difference)-1.)/2., -1., 1.))))
+                if angle > 1.:
+                    # Retain the ordinary move's orientation-lock drift gate.
+                    raise ValueError('Tool orientation changed; align and lock orientation before relative Z motion')
+                if not self.send_move(target, jog=False, orientation=orientation):
+                    raise ValueError('FR3 Studio did not accept the relative Z move')
+                self.accept_camera_motion(future, message='Relative workpiece Z move accepted; live TCP attitude held',
+                                          kind='relative_z', target_plane_xyz=plane_target, target_rpy=orientation)
+                return
             if not self.send_move(target, jog=False):
                 raise ValueError('FR3 Studio did not accept the move; check that no other command is running')
             self.accept_camera_motion(future, message='Bounded move accepted by FR3 Studio', target_plane_xyz=plane_target)
@@ -1442,7 +1530,10 @@ class MainWindow(QMainWindow):
     def accept_camera_motion(self, future, **details):
         """Acknowledge queueing with an ID; the worker publishes the actual outcome."""
         self.camera_motion_counter += 1
+        kind = details.pop('kind', None)
         self.camera_motion = dict(id=self.camera_motion_counter, status='pending')
+        if kind:
+            self.camera_motion['kind'] = kind
         # Publish before returning the HTTP response so the first status poll
         # sees this command rather than the previous command's terminal result.
         if self.robot_link is not None:
@@ -2035,7 +2126,7 @@ class MainWindow(QMainWindow):
         self.send_move([w.value() for w in self.targets])
 
     def send_move(self, target, speed=None, jog=False, orientation=None, sequence=None,
-                  rotation_step=0, coordinated_planar=False, reviewed_pose=False):
+                  rotation_step=0, coordinated_planar=False, reviewed_pose=False, return_travel_limit_mm=None):
         if not self.arm.isChecked() or self.client.busy:
             return False
         try:
@@ -2047,7 +2138,7 @@ class MainWindow(QMainWindow):
                 plane_target = self.motion_target_to_plane(target)
                 checked_target(plane, self.state['tcp'], plane_target, orientation, self.limits(),
                                rotation_step=rotation_step, coordinated_planar=coordinated_planar,
-                               reviewed_pose=reviewed_pose)
+                               reviewed_pose=reviewed_pose, return_travel_limit_mm=return_travel_limit_mm)
             else:
                 plane_target = target
                 if sequence == 'pick':
@@ -2061,6 +2152,8 @@ class MainWindow(QMainWindow):
                 args['coordinated_planar'] = True
             if reviewed_pose:
                 args['reviewed_pose'] = True
+            if return_travel_limit_mm is not None:
+                args['return_travel_limit_mm'] = return_travel_limit_mm
             if sequence is not None:
                 args['sequence'] = sequence
             accepted = self.client.start_plane_jog(args) if jog else self.client.call('move', args)

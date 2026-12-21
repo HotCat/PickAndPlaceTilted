@@ -3,13 +3,15 @@ import os
 import time
 from unittest.mock import Mock, patch
 
+import pytest
+
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
 from pcbvision.backtracking_window import BacktrackingWindow
-from test_backtracking import Scene
+from test_backtracking import Scene, placement_checkpoint
 
 
 class Worker(QObject):
@@ -349,3 +351,246 @@ def test_secondary_fixture_workflow_teaches_profile_and_runs_without_unrelated_a
     finally:
         if dialog: dialog.close()
         camera.close(); app.processEvents()
+
+
+def test_supervised_cycle_settings_and_touch_z_are_saved_in_active_profile():
+    from types import SimpleNamespace
+    from pcbvision.pick_place_cycle_window import PickPlaceCycleWindow
+    app = QApplication.instance() or QApplication([])
+    camera = Camera(); camera._active_production_profile = 'test'
+    settings = {'pickup_descent_mm': -8., 'speed_percent': 3.,
+                'route_poses_base': [[10., 20., 30., 180., 0., 0.]]}
+    class Store:
+        saved = None
+        def pick_place_cycle_settings(self, name):
+            assert name == 'test'
+            return dict(settings)
+        def save_pick_place_cycle_settings(self, name, payload):
+            assert name == 'test'
+            self.saved = payload
+            settings.update(payload)
+    store = Store()
+    camera._production_store = lambda: store
+    template = dict(camera.scene.template, capture_xyz=[0., 0., 50.])
+    from test_backtracking import secondary_baseline
+    context = dict(camera.scene.context, name='test', template=template,
+                   pickup_offset={'test': True},
+                   secondary_vision=secondary_baseline(camera.scene))
+    dialog = None
+    try:
+        with patch('pcbvision.pick_place_cycle_window.load_context', return_value=context):
+            dialog = PickPlaceCycleWindow(camera)
+            assert dialog.descent.value() == -8.
+            assert dialog.speed.value() == 3.
+            assert dialog.routes.rowCount() == 1
+            assert dialog.placement_checkpoint is None
+            assert 'not taught' in dialog.destination.text()
+            dialog.review.setChecked(True)
+            assert not dialog.start_pickup.isEnabled()
+            checkpoint_state = camera.scene.state()
+            checkpoint_state.update(tcp=[12., 23., 55., 0., 0., 17.], plane_xyz=[12., 23., 55.])
+            with patch('pcbvision.pick_place_cycle_window.RobotStudioLink') as link:
+                link.return_value.state.return_value = checkpoint_state
+                dialog.capture_checkpoint.click()
+            assert store.saved['placement_checkpoint']['tcp_base'] == checkpoint_state['tcp']
+            assert not dialog.review.isChecked()
+            assert '12.000, 23.000, 55.000' in dialog.destination.text()
+            dialog.review.setChecked(True)
+            assert dialog.start_pickup.isEnabled()
+            dialog.speed.setValue(5.)
+            assert store.saved['speed_percent'] == 5.
+            assert dialog.segment_limit.value() == 100.
+            dialog.review.setChecked(True)
+            dialog.segment_limit.setValue(400.)
+            assert store.saved['transport_segment_limit_mm'] == 400.
+            assert not dialog.review.isChecked()
+            # The touch teach computes a signed delta from saved vision Z and
+            # stores only that relative distance, never an absolute target.
+            fake_state = dict(motion_ready=True, plane_signature='plane', plane_xyz=[2., 3., 37.])
+            with patch('pcbvision.pick_place_cycle_window.RobotStudioLink') as link:
+                link.return_value.state.return_value = fake_state
+                dialog.record_descent()
+            assert dialog.descent.value() == -13.
+            assert store.saved['pickup_descent_mm'] == -13.
+            assert dialog.start_pickup.isEnabled() is False  # path review is still required
+            dialog.close()
+            dialog = PickPlaceCycleWindow(camera)
+            assert dialog.placement_checkpoint['tcp_base'] == checkpoint_state['tcp']
+            assert '12.000, 23.000, 55.000' in dialog.destination.text()
+    finally:
+        if dialog: dialog.close()
+        camera.close(); app.processEvents()
+
+
+def test_cycle_job_waits_for_pivot_worker_before_capture_and_descent():
+    from pcbvision.backtracking import AlignmentRunner
+    from pcbvision.pick_place_cycle_window import CycleJob
+    from test_backtracking import make_offset
+    app = QApplication.instance() or QApplication([])
+    scene = Scene()
+    scene.context['pickup_offset'] = make_offset(scene)
+    scene.tcp[:] = [3., 4., 50.]
+    original_state = scene.state
+    captures = []
+
+    def state():
+        result = original_state()
+        if scene.commands and scene.t < 1.5:
+            result.update(capture_ready=False, motion_ready=False,
+                          camera_motion=dict(id=1, status='pending'))
+        return result
+
+    def capture():
+        assert scene.state()['motion_ready']  # Never capture during pending return.
+        captures.append(scene.t)
+        return scene.image()
+
+    scene.state = state
+    job = CycleJob(scene.context, 'pickup', -4., [], 3.,
+                   placement_checkpoint=placement_checkpoint(scene))
+    job.capture = capture
+    successes, failures = [], []
+    job.succeeded.connect(successes.append)
+    job.failed.connect(failures.append)
+
+    def runner(*args, **kwargs):
+        return AlignmentRunner(*args, **kwargs, clock=scene.clock, pause=scene.sleep)
+
+    with patch('pcbvision.pick_place_cycle_window.RobotStudioLink', return_value=scene), \
+            patch('pcbvision.pick_place_cycle_window.AlignmentRunner', side_effect=runner), \
+            patch('pcbvision.probe_registration.estimate_probe_pose', side_effect=lambda frame, *a, **k: frame):
+        job.run()
+    assert failures == [] and len(successes) == 1
+    assert len(captures) == 1 and captures[0] >= 1.5
+    assert scene.tcp[2] == 46. and scene.stops == 0
+    assert successes[0]['descent']['delta_z_mm'] == -4.
+
+
+def test_return_travel_limit_control_loads_and_saves_active_profile():
+    app = QApplication.instance() or QApplication([])
+    camera = Camera()
+    profile = {'return_travel_limit_mm': 250.}
+    store = Mock()
+    store.load.return_value = profile
+    def save(name, value):
+        assert name == 'test'
+        profile['return_travel_limit_mm'] = value
+    store.save_return_travel_limit.side_effect = save
+    camera._production_store.return_value = store
+    dialog = None
+    try:
+        dialog = BacktrackingWindow(camera)
+        assert dialog.return_limit.value() == 250.
+        store.save_return_travel_limit.assert_not_called()
+        dialog.return_limit.setValue(400.)
+        store.save_return_travel_limit.assert_called_once_with('test', 400.)
+        dialog.close()
+        dialog = BacktrackingWindow(camera)
+        assert dialog.return_limit.value() == 400.
+    finally:
+        if dialog: dialog.close()
+        camera.close(); app.processEvents()
+
+
+def test_transport_job_passes_profile_segment_limit_after_ascent():
+    from pcbvision.pick_place_cycle_window import CycleJob
+    app = QApplication.instance() or QApplication([])
+    scene = Scene()
+    baseline = {'baseline': True}
+    checkpoint = placement_checkpoint(scene)
+    scene.context['secondary_vision'] = baseline
+    route = [[300., 0., 50., 180., 0., 0.]]
+    job = CycleJob(scene.context, 'transport', -8., route, 4.,
+                   transport_segment_limit_mm=400., placement_checkpoint=checkpoint)
+    failures = []
+    stages = []
+    job.failed.connect(failures.append)
+    job.stage_changed.connect(stages.append)
+    with patch('pcbvision.pick_place_cycle_window.RobotStudioLink'), \
+            patch('pcbvision.pick_place_cycle_window.AlignmentRunner') as runner_class:
+        runner = runner_class.return_value
+        job.run()
+        runner.move_relative_z.assert_called_once_with(8.)
+        runner.transport_to_fixture.assert_called_once_with(baseline, route, 4., segment_limit_mm=400.,
+                                                            placement_checkpoint=checkpoint)
+    assert not failures
+    assert stages[0] == 'Relative ascent to vision Z: started'
+    assert stages[1].startswith('Relative ascent to vision Z: completed in ')
+
+
+@pytest.mark.parametrize('mode', ['pickup', 'transport'])
+def test_cycle_without_checkpoint_refuses_before_any_motion(mode):
+    from pcbvision.pick_place_cycle_window import CycleJob
+    app = QApplication.instance() or QApplication([])
+    s = Scene()
+    job = CycleJob(s.context, mode, -4., [], 4.)
+    failures = []
+    job.failed.connect(failures.append)
+    with patch('pcbvision.pick_place_cycle_window.RobotStudioLink'), \
+            patch('pcbvision.pick_place_cycle_window.AlignmentRunner') as runner:
+        job.run()
+        runner.assert_not_called()
+    assert failures == ['Record a placement checkpoint before starting the cycle']
+
+
+@pytest.mark.parametrize('accurate_endpoint', [True, False])
+def test_transport_cycle_replays_ascent_drift_before_dispatching_route(accurate_endpoint):
+    from pcbvision.backtracking import AlignmentRunner
+    from pcbvision.pick_place_cycle_window import CycleJob
+    from test_backtracking import secondary_baseline
+    app = QApplication.instance() or QApplication([])
+    scene = Scene()
+    scene.context['secondary_vision'] = secondary_baseline(scene)
+    checkpoint = placement_checkpoint(scene)
+    scene.tcp[2] = 46.
+    original_state = scene.state
+    moving = [False]
+    samples = [0]
+
+    def move(state, dx, dy, dz, **kwargs):
+        assert (dx, dy, dz) == (0., 0., 4.)
+        scene.commands.append(('ascent', dz))
+        moving[0] = True
+        return dict(accepted=True, motion_id=1)
+
+    def state():
+        pending = False
+        if moving[0]:
+            samples[0] += 1
+            pending = samples[0] < 10
+            scene.tcp[2] = min(50., 46.+samples[0]*.4)
+            scene.tcp[:2] = (-.0917, .0597) if pending or not accurate_endpoint else (0., 0.)
+            moving[0] = pending
+        result = original_state()
+        if pending:
+            result.update(capture_ready=False, motion_ready=False, controller_stopped=False,
+                          camera_motion=dict(id=1, status='pending'))
+        return result
+
+    scene.state, scene.move_relative = state, move
+    job = CycleJob(scene.context, 'transport', -4., [[10., 0., 50., 0., 0., 17.]], 4.,
+                   placement_checkpoint=checkpoint)
+    job.capture = scene.image
+    successes, failures, stages = [], [], []
+    job.succeeded.connect(successes.append)
+    job.failed.connect(failures.append)
+    job.stage_changed.connect(stages.append)
+
+    def runner(*args, **kwargs):
+        return AlignmentRunner(*args, **kwargs, clock=scene.clock, pause=scene.sleep)
+
+    with patch('pcbvision.pick_place_cycle_window.RobotStudioLink', return_value=scene), \
+            patch('pcbvision.pick_place_cycle_window.AlignmentRunner', side_effect=runner), \
+            patch('pcbvision.probe_registration.estimate_probe_pose', side_effect=lambda frame, *a, **k: frame):
+        job.run()
+    if accurate_endpoint:
+        assert not failures and len(successes) == 1
+        assert [command[0] for command in scene.commands] == ['ascent', 'route']
+        assert stages[1].startswith('Relative ascent to vision Z: completed in ')
+        assert stages[-1] == 'Secondary fixture correction: completed'
+        assert scene.stops == 0
+    else:
+        assert not successes and 'Relative Z endpoint outside tolerance' in failures[0]
+        assert [command[0] for command in scene.commands] == ['ascent']
+        assert stages == ['Relative ascent to vision Z: started']
+        assert scene.stops == 1

@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import select
 import time
+import threading
 import xmlrpc.client
 import numpy as np
 
@@ -542,7 +543,7 @@ class Session:
         return self.read()
 
     def move(self, plane, target, orientation, bounds, speed, jog_token=None, sequence=None,
-             rotation_step=0, coordinated_planar=False, reviewed_pose=False):
+             rotation_step=0, coordinated_planar=False, reviewed_pose=False, return_travel_limit_mm=None):
         state = self.ready(motion=True)
         if plane.get('reference') != 'robot_base':
             raise MoveRejected("This plane was captured with the old coordinate-frame bug. Load a recovered base-frame calibration or reteach the plane before using it.")
@@ -567,6 +568,8 @@ class Session:
                 raise MoveRejected("Base workpiece 0 has a nonzero offset. Click “Use base workpiece 0” before moving.")
         try:
             frame = Plane.teach(plane['name'], plane['points'])
+            if return_travel_limit_mm is not None and (sequence is not None or jog_token is not None):
+                raise OperatorValueError('Return-to-vision travel limit cannot apply to a sequence or held jog')
             if coordinated_planar and (sequence is not None or jog_token is not None):
                 raise OperatorValueError('Coordinated camera motion cannot be a sequence or held jog')
             if sequence not in (None, 'pick', 'transfer') or (sequence is not None and jog_token is not None):
@@ -574,7 +577,7 @@ class Session:
             if sequence is None:
                 pose = checked_target(frame, state['tcp'], target, orientation, bounds,
                                       rotation_step=rotation_step, coordinated_planar=coordinated_planar,
-                                      reviewed_pose=reviewed_pose)
+                                      reviewed_pose=reviewed_pose, return_travel_limit_mm=return_travel_limit_mm)
             else:
                 # A recipe explicitly teaches full base TCP poses. Retain those
                 # orientations and check the pickup box only on source moves.
@@ -667,7 +670,80 @@ class Session:
             raise OperatorError('Motion did not reach the target within 15 seconds')
         return self.read()
 
-    def move_blended_route(self, plane, poses, bounds, speed, blend_radius=10.):
+    def route_feedback(self, verified):
+        """Read the independent state socket without using the busy RPC proxy.
+
+        The route preflight verifies tool offsets and base workpiece 0 via RPC.
+        While MoveL blocks, packets supply live base TCP and safety/frame flags;
+        an unchanged packet is never relabelled as fresh telemetry.
+        """
+        sample = getattr(self.robot, '_fr3_feedback_sample', None)
+        if (sample is None or getattr(self.robot, '_fr3_feedback_error', None) or
+                self.robot.reconnect_flag):
+            raise OperatorError('Robot feedback stream unavailable during blended transport')
+        pkg, received_at = sample
+        if not 0. <= time.monotonic()-received_at <= .8:
+            raise OperatorError('Robot feedback stream is stale during blended transport')
+        if int(pkg.tool) != verified['tool'] or int(pkg.user) != 0:
+            raise OperatorError('Controller tool/workpiece changed during blended transport')
+        errors = [int(pkg.main_code), int(pkg.sub_code)]
+        safe = not any((pkg.EmergencyStop, pkg.collisionState, pkg.safety_stop0_state, pkg.safety_stop1_state))
+        if not safe or any(errors) or not pkg.rbtEnableState or int(pkg.robot_mode) != 1:
+            raise OperatorError('Controller safety, enable, mode or fault changed during blended transport')
+        tcp = vector(pkg.tl_cur_pos, 6)
+        offset = vector(verified['tool_offset'], 6)
+        flange_r = rotation(tcp[3:]) @ rotation(offset[3:]).T
+        flange = [*(tcp[:3]-flange_r @ offset[:3]).tolist(), *rpy(flange_r)]
+        return dict(verified, tcp=tcp.tolist(), flange=flange,
+                    joints=vector(pkg.jt_cur_pos, 6).tolist(), errors=errors, safe=bool(safe),
+                    enabled=bool(pkg.rbtEnableState), mode=int(pkg.robot_mode),
+                    stopped=int(pkg.robot_state) == 1 and int(pkg.motion_done) == 1,
+                    program_stopped=int(pkg.program_state) == 1,
+                    feedback_received_at=received_at)
+
+    @contextlib.contextmanager
+    def route_feedback_monitor(self, verified):
+        if self.sim or self.event_sink is None:
+            yield lambda: None
+            return
+        done, errors = threading.Event(), []
+        sink = self.event_sink
+        def check_monitor():
+            if errors:
+                raise errors[0]
+        # Refuse before dispatch if no valid independent telemetry is available.
+        initial = self.route_feedback(verified)
+        sink(dict(event='move_state', result=initial))
+        def monitor():
+            last_received = initial['feedback_received_at']
+            try:
+                while not done.wait(.05):
+                    feedback = self.route_feedback(verified)
+                    if feedback['feedback_received_at'] > last_received:
+                        sink(dict(event='move_state', result=feedback))
+                        last_received = feedback['feedback_received_at']
+            except Exception as exc:
+                errors.append(exc)
+                # The GUI terminates the busy worker and uses its independent
+                # stop process even if the motion RPC has not returned yet.
+                sink(dict(event='route_feedback_error', error=error_message(exc).payload()))
+        thread = threading.Thread(target=monitor, name='route-feedback', daemon=True)
+        thread.start()
+        try:
+            yield check_monitor
+            check_monitor()
+        finally:
+            done.set()
+            thread.join()
+
+    def move_blended_route(self, plane, poses, bounds, speed, blend_radius=10., segment_limit_mm=100.):
+        state = self.ready(motion=True)
+        with self.route_feedback_monitor(state) as check_feedback:
+            return self._move_blended_route(state, plane, poses, bounds, speed,
+                                            blend_radius, segment_limit_mm, check_feedback)
+
+    def _move_blended_route(self, state, plane, poses, bounds, speed, blend_radius,
+                            segment_limit_mm, check_feedback):
         """Queue transit points with controller corner blending and stop at the end.
 
         Each intermediate MoveL uses FAIRINO's documented nonblocking blend
@@ -675,7 +751,6 @@ class Session:
         stop). Adjacent IK solutions are chained to preserve the same joint
         branch throughout the taught route.
         """
-        state = self.ready(motion=True)
         if plane.get('reference') != 'robot_base':
             raise MoveRejected("This plane was captured with the old coordinate-frame bug. Load a recovered base-frame calibration or reteach the plane before using it.")
         if self.slot == 0:
@@ -699,9 +774,12 @@ class Session:
         blend_radius = float(blend_radius)
         if not np.isfinite(blend_radius) or not 0 <= blend_radius <= 25:
             raise OperatorValueError('Transit blend radius must be between 0 and 25 mm')
+        segment_limit_mm = float(segment_limit_mm)
+        if not np.isfinite(segment_limit_mm) or not 1. <= segment_limit_mm <= 1000.:
+            raise MoveRejected('Transport segment travel limit must be between 1 and 1000 mm')
         checked, previous = [], state['tcp']
         for pose in poses:
-            target_pose = checked_sequence_target(previous, pose)
+            target_pose = checked_sequence_target(previous, pose, max_distance=segment_limit_mm)
             checked.append(target_pose)
             previous = target_pose
         if self.sim:
@@ -720,6 +798,7 @@ class Session:
         reference_joints = vector(state['joints'], 6).tolist()
         planned_joints = []
         for pose in checked:
+            check_feedback()
             joints = vector(check(self.robot.GetInverseKinRef(0, pose, reference_joints),
                                   'GetInverseKinRef'), 6).tolist()
             planned_joints.append(joints)
@@ -733,6 +812,7 @@ class Session:
         # positive blend radii let the controller pass transit corners; the
         # final blendR=-1 blocks until the exact Pick/Place endpoint is reached.
         for index, (pose, joints) in enumerate(zip(checked, planned_joints)):
+            check_feedback()
             final = index == len(checked)-1
             if final:
                 corner_radius = -1.  # The pick/place endpoint is an exact stop.
@@ -754,6 +834,7 @@ class Session:
         feedback = None
         position_error = orientation_error = float('inf')
         while time.monotonic() < deadline:
+            check_feedback()
             feedback = self.read()
             if not feedback['safe'] or any(feedback['errors']) or not feedback['enabled']:
                 raise OperatorError('Controller stopped or faulted during the blended transit route')
@@ -821,9 +902,11 @@ def main():
     session.move_cancelled = inbox.cancelled
     next_tick, next_state = 0., 0.
     protocol_output = sys.stdout
+    protocol_lock = threading.Lock()
 
     def reply(data):
-        print(json.dumps(data), file=protocol_output, flush=True)
+        with protocol_lock:
+            print(json.dumps(data), file=protocol_output, flush=True)
 
     session.event_sink = reply
 

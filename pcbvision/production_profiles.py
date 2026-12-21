@@ -87,6 +87,15 @@ class ProductionProfileStore:
                 raise ValueError(f'Missing {key} asset in production profile: {path.name}')
         if 'cad' not in assets or 'intrinsics' not in assets or 'anchors' not in assets or 'sift' not in assets:
             raise ValueError('Production profile needs CAD, matching intrinsics, probe anchors and a SIFT reference')
+        if 'planar_verification' in data:
+            settings = data['planar_verification']
+            if not isinstance(settings, dict):
+                raise ValueError('Invalid planar verification settings in production profile')
+            self._validate_planar_verification(settings.get('z_tolerance_mm', .5),
+                                               settings.get('max_correction_mm', 2.))
+        if 'pick_place_cycle' in data:
+            self._validate_pick_place_cycle(data['pick_place_cycle'])
+        self.validate_return_travel_limit(data.get('return_travel_limit_mm', 100.))
         anchor_path = self.directory(data['name']) / assets['anchors']
         if check_assets:
             recipe = json.loads(anchor_path.read_text(encoding='utf-8'))
@@ -150,6 +159,124 @@ class ProductionProfileStore:
         atomic_json(self.manifest_path(name), data)
         return data
 
+    def planar_verification_settings(self, name):
+        """Return saved per-product Z and correction limits, with legacy defaults."""
+        data = self.load(name)
+        settings = data.get('planar_verification', {})
+        if not isinstance(settings, dict):
+            raise ValueError('Invalid planar verification settings in production profile')
+        z_tolerance = settings.get('z_tolerance_mm', .5)
+        max_correction = settings.get('max_correction_mm', 2.)
+        self._validate_planar_verification(z_tolerance, max_correction)
+        return {'z_tolerance_mm': float(z_tolerance),
+                'max_correction_mm': float(max_correction)}
+
+    @staticmethod
+    def validate_return_travel_limit(value):
+        import math
+        value = float(value)
+        if not math.isfinite(value) or not 1. <= value <= 1000.:
+            raise ValueError('Return-to-vision travel limit must be between 1 and 1000 mm')
+        return value
+
+    def save_return_travel_limit(self, name, value):
+        value = self.validate_return_travel_limit(value)
+        data = self.load(name)
+        data['return_travel_limit_mm'] = value
+        atomic_json(self.manifest_path(name), data)
+
+    @staticmethod
+    def _validate_planar_verification(z_tolerance_mm, max_correction_mm):
+        import math
+        values = (float(z_tolerance_mm), float(max_correction_mm))
+        if (not all(math.isfinite(value) for value in values) or
+                not .1 <= values[0] <= 5. or not .1 <= values[1] <= 10.):
+            raise ValueError('Planar verification settings are outside supported limits')
+        return values
+
+    def save_planar_verification_settings(self, name, z_tolerance_mm, max_correction_mm):
+        """Persist the planar-page safety controls under one product profile."""
+        z_tolerance, max_correction = self._validate_planar_verification(
+            z_tolerance_mm, max_correction_mm)
+        data = self.load(name)
+        data['planar_verification'] = {
+            'z_tolerance_mm': z_tolerance,
+            'max_correction_mm': max_correction,
+        }
+        atomic_json(self.manifest_path(name), data)
+        return data
+
+    @staticmethod
+    def _validate_pick_place_cycle(settings):
+        import math
+        if not isinstance(settings, dict):
+            raise ValueError('Invalid pick/place cycle settings in production profile')
+        descent = settings.get('pickup_descent_mm')
+        speed = settings.get('speed_percent', 1.)
+        segment_limit = ProductionProfileStore.validate_transport_segment_limit(
+            settings.get('transport_segment_limit_mm', 100.))
+        poses = settings.get('route_poses_base', [])
+        if (descent is not None and (not math.isfinite(float(descent)) or
+                                     not .05 <= abs(float(descent)) <= 100.)):
+            raise ValueError('Pickup descent must be a relative Z distance from 0.05 to 100 mm')
+        if not math.isfinite(float(speed)) or not 0. < float(speed) <= 100.:
+            raise ValueError('Pick/place cycle speed must be in (0, 100]%')
+        if not isinstance(poses, list) or len(poses) > 48:
+            raise ValueError('Pick/place cycle route must contain at most 48 base TCP poses')
+        for pose in poses:
+            values = [float(value) for value in pose]
+            if len(values) != 6 or not all(math.isfinite(value) for value in values):
+                raise ValueError('Each pick/place route waypoint must have six finite base TCP values')
+        checkpoint = settings.get('placement_checkpoint')
+        if checkpoint is not None:
+            checkpoint = ProductionProfileStore.validate_placement_checkpoint(checkpoint)
+        return {'pickup_descent_mm': None if descent is None else float(descent),
+                'speed_percent': float(speed),
+                'transport_segment_limit_mm': segment_limit,
+                'route_poses_base': [[float(value) for value in pose] for pose in poses],
+                'placement_checkpoint': checkpoint}
+
+    @staticmethod
+    def validate_placement_checkpoint(checkpoint):
+        """A taught approach endpoint, separate from the secondary image baseline."""
+        import math
+        if not isinstance(checkpoint, dict):
+            raise ValueError('Record a placement checkpoint before starting the cycle')
+        result = {}
+        for key, count in [('tcp_base', 6), ('plane_xyz', 3)]:
+            values = checkpoint.get(key)
+            if not isinstance(values, (list, tuple)) or len(values) != count:
+                raise ValueError('Placement checkpoint must contain a complete base TCP and workpiece XYZ pose')
+            values = [float(value) for value in values]
+            if not all(math.isfinite(value) for value in values):
+                raise ValueError('Placement checkpoint pose must be finite')
+            result[key] = values
+        for key in ('fingerprint', 'plane_signature', 'tool_signature'):
+            if not isinstance(checkpoint.get(key), str) or not checkpoint[key]:
+                raise ValueError('Placement checkpoint calibration identity is missing')
+            result[key] = checkpoint[key]
+        return result
+
+    @staticmethod
+    def validate_transport_segment_limit(value):
+        import math
+        value = float(value)
+        if not math.isfinite(value) or not 1. <= value <= 1000.:
+            raise ValueError('Transport segment travel limit must be between 1 and 1000 mm')
+        return value
+
+    def pick_place_cycle_settings(self, name):
+        data = self.load(name)
+        return self._validate_pick_place_cycle(data.get('pick_place_cycle', {
+            'pickup_descent_mm': None, 'speed_percent': 1., 'route_poses_base': []}))
+
+    def save_pick_place_cycle_settings(self, name, settings):
+        normalized = self._validate_pick_place_cycle(settings)
+        data = self.load(name)
+        data['pick_place_cycle'] = normalized
+        atomic_json(self.manifest_path(name), data)
+        return data
+
     def save(self, name, camera_identity, parameters, image_size, board_layer, sources,
              anchor_recipe, *, overwrite=False, backtracking=None):
         """Copy current validated setup into profile-local files and manifest."""
@@ -158,13 +285,12 @@ class ProductionProfileStore:
         manifest = target / 'profile.json'
         if manifest.exists() and not overwrite:
             raise ValueError('Production profile already exists; select it and use Save')
+        existing_profile = self.load(name) if manifest.exists() else {}
         if backtracking is None and manifest.exists():
-            existing_profile = self.load(name)
             backtracking = existing_profile.get('backtracking')
             pickup_offset = existing_profile.get('pickup_offset')
             secondary_vision = existing_profile.get('secondary_vision')
         else:
-            existing_profile = self.load(name) if manifest.exists() else {}
             pickup_offset = existing_profile.get('pickup_offset')
             secondary_vision = existing_profile.get('secondary_vision')
         target.mkdir(parents=True, exist_ok=True)
@@ -239,6 +365,12 @@ class ProductionProfileStore:
             data['pickup_offset'] = pickup_offset
         if secondary_vision is not None:
             data['secondary_vision'] = secondary_vision
+        if 'planar_verification' in existing_profile:
+            data['planar_verification'] = existing_profile['planar_verification']
+        if 'pick_place_cycle' in existing_profile:
+            data['pick_place_cycle'] = existing_profile['pick_place_cycle']
+        if 'return_travel_limit_mm' in existing_profile:
+            data['return_travel_limit_mm'] = existing_profile['return_travel_limit_mm']
         self.validate(data, check_assets=False)
         atomic_json(manifest, data)
         self.validate(data)

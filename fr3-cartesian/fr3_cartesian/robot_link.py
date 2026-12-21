@@ -70,12 +70,13 @@ class RobotLinkServer(QObject):
                 self.respond(200, snapshot)
 
             def do_POST(self):
-                if self.path not in ('/v1/relative-move', '/v1/plane-move', '/v1/pose-move', '/v1/stop'):
+                if self.path not in ('/v1/relative-move', '/v1/plane-move', '/v1/pose-move',
+                                     '/v1/blended-route', '/v1/stop'):
                     self.respond(404, {'error': 'unknown endpoint'})
                     return
                 try:
                     length = int(self.headers.get('Content-Length', '0'))
-                    if length <= 0 or length > 4096:
+                    if length <= 0 or length > 32768:
                         raise ValueError('invalid request size')
                     request = json.loads(self.rfile.read(length))
                     if not isinstance(request, dict) or request.get('token') != owner.token:

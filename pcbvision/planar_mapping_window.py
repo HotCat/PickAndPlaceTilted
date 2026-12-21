@@ -190,10 +190,12 @@ class PlanarMappingWindow(QDialog):
         self.fit_label.setWordWrap(True)
         self.target_label = QLabel('Red crosshair = image center. Click the live frame to select a target pixel.')
         self.target = None
-        self.z_tolerance = QDoubleSpinBox(); self.z_tolerance.setRange(.1, 5.); self.z_tolerance.setDecimals(1); self.z_tolerance.setValue(.5); self.z_tolerance.setSuffix(' mm Z tolerance')
+        self.z_tolerance = QDoubleSpinBox(); self.z_tolerance.setRange(.1, 5.); self.z_tolerance.setDecimals(1); self.z_tolerance.setValue(.5); self.z_tolerance.setSuffix(' mm Z tolerance · profile')
+        self.z_tolerance.setToolTip('Saved automatically in the active production profile / 自动保存在当前生产配置中')
         self.z_status = QLabel('Calibration workpiece Z: —')
         self.z_status.setWordWrap(True)
-        self.move_cap = QDoubleSpinBox(); self.move_cap.setRange(.1, 10); self.move_cap.setDecimals(1); self.move_cap.setValue(2.0); self.move_cap.setSuffix(' mm max correction')
+        self.move_cap = QDoubleSpinBox(); self.move_cap.setRange(.1, 10); self.move_cap.setDecimals(1); self.move_cap.setValue(2.0); self.move_cap.setSuffix(' mm max correction · profile')
+        self.move_cap.setToolTip('Saved automatically in the active production profile / 自动保存在当前生产配置中')
         self.move_button = QPushButton('Move selected pixel to image center… / 移动所选像素至图像中心…')
         self.move_button.clicked.connect(self.verify_move)
         self.move_button.setEnabled(False)
@@ -221,6 +223,9 @@ class PlanarMappingWindow(QDialog):
         self.camera.snapshot_ready.connect(self._snapshot_ready)
         self.camera.worker.preview_ready.connect(self._live_frame)
         self.z_tolerance.valueChanged.connect(lambda _value: self._update_z_controls(self.latest_robot_state))
+        self.z_tolerance.valueChanged.connect(self._save_verification_settings)
+        self.move_cap.valueChanged.connect(self._save_verification_settings)
+        self._load_verification_settings()
         self._link_timer = QTimer(self); self._link_timer.setInterval(500); self._link_timer.timeout.connect(self.refresh_robot_state); self._link_timer.start()
         self.refresh_robot_state()
         self._style()
@@ -232,6 +237,36 @@ class PlanarMappingWindow(QDialog):
         row = QWidget(); layout = QHBoxLayout(row); layout.setContentsMargins(0, 0, 0, 0)
         for item in items: layout.addWidget(item)
         return row
+
+    def _load_verification_settings(self):
+        """Load limits from the active product profile; keep safe defaults otherwise."""
+        name = getattr(self.camera, '_active_production_profile', '')
+        if not name:
+            return
+        try:
+            settings = self.camera._production_store().planar_verification_settings(name)
+            # Signals are already connected, but loading an existing profile is
+            # not a user edit and must not rewrite its manifest on open.
+            self.z_tolerance.blockSignals(True)
+            self.move_cap.blockSignals(True)
+            self.z_tolerance.setValue(settings['z_tolerance_mm'])
+            self.move_cap.setValue(settings['max_correction_mm'])
+        except Exception as exc:
+            self.status.setText(f'Profile-scoped verification limits unavailable; using defaults: {exc}')
+        finally:
+            self.z_tolerance.blockSignals(False)
+            self.move_cap.blockSignals(False)
+
+    def _save_verification_settings(self, *_args):
+        """Write both controls together so each value survives app restart."""
+        name = getattr(self.camera, '_active_production_profile', '')
+        if not name:
+            return
+        try:
+            self.camera._production_store().save_planar_verification_settings(
+                name, self.z_tolerance.value(), self.move_cap.value())
+        except Exception as exc:
+            self.status.setText(f'Could not save profile-scoped planar limits: {exc}')
 
     def _style(self):
         self.setStyleSheet('''QDialog {background:#1d2630;color:#edf1f7} QLabel,QCheckBox {color:#edf1f7} QSpinBox,QDoubleSpinBox,QLineEdit,QListWidget {background:#111a22;color:#edf1f7;border:1px solid #45586c;padding:5px} QPushButton {background:#34485b;color:#edf1f7;padding:7px;border:1px solid #526c83;border-radius:3px} QPushButton:disabled {color:#82909d;background:#263441}''')

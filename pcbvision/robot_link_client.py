@@ -7,6 +7,15 @@ import urllib.error
 import urllib.request
 
 
+class MotionNotAccepted(RuntimeError):
+    """Studio explicitly refused a command before queueing robot motion.
+
+    Network failures remain ordinary RuntimeError instances because an HTTP
+    timeout can happen after Studio queued the command and still needs the
+    caller's conservative stop behavior.
+    """
+
+
 def descriptor_path():
     import os
     return Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'pickplace-workbench/fr3-studio-link.json'
@@ -55,7 +64,7 @@ class RobotStudioLink:
                       coordinate_frame=None, motion_kind=None):
         descriptor = self.descriptor()
         if state.get('token') is not None and descriptor['token'] != state['token']:
-            raise RuntimeError('FR3 Studio session changed before sending correction')
+            raise MotionNotAccepted('FR3 Studio session changed before sending correction')
         request_data = json.dumps(dict(token=descriptor['token'],
             plane_signature=state['plane_signature'], dx_mm=float(dx_mm), dy_mm=float(dy_mm),
             dz_mm=float(dz_mm), expected_z_mm=(None if expected_z_mm is None else float(expected_z_mm)),
@@ -72,14 +81,15 @@ class RobotStudioLink:
             try:
                 result = json.loads(exc.read(65536))
             except Exception:
-                raise RuntimeError(f'FR3 Studio rejected the move (HTTP {exc.code})') from exc
+                raise MotionNotAccepted(f'FR3 Studio rejected the move (HTTP {exc.code})') from exc
         except (OSError, urllib.error.URLError) as exc:
             raise RuntimeError(f'FR3 Studio did not accept the relative move: {exc}') from exc
         if not result.get('accepted'):
-            raise RuntimeError(result.get('error', 'FR3 Studio rejected the move'))
+            raise MotionNotAccepted(result.get('error', 'FR3 Studio rejected the move'))
         return result
 
-    def move_to_plane(self, state, target_xyz, target_rpy=None):
+    def move_to_plane(self, state, target_xyz, target_rpy=None, *, orientation_only=False,
+                      return_travel_limit_mm=None):
         """Ask FR3 Studio for a reviewed absolute plane position or full TCP pose."""
         target_xyz = [float(value) for value in target_xyz]
         if len(target_xyz) != 3:
@@ -87,11 +97,15 @@ class RobotStudioLink:
         descriptor = self.descriptor()
         payload = dict(token=descriptor['token'], plane_signature=state['plane_signature'],
                        target_plane_xyz=target_xyz)
+        if return_travel_limit_mm is not None:
+            payload['return_travel_limit_mm'] = float(return_travel_limit_mm)
         endpoint = '/v1/plane-move'
         if target_rpy is not None:
             if len(target_rpy) != 3:
                 raise ValueError('TCP orientation must contain Rx, Ry and Rz')
             payload.update(target_rpy=[float(value) for value in target_rpy], expected_tcp=state.get('tcp'))
+            if orientation_only:
+                payload['orientation_only'] = True
             endpoint = '/v1/pose-move'
         request_data = json.dumps(payload).encode()
         request = urllib.request.Request(
@@ -104,9 +118,40 @@ class RobotStudioLink:
             try:
                 result = json.loads(exc.read(65536))
             except Exception:
-                raise RuntimeError(f'FR3 Studio rejected the plane move (HTTP {exc.code})') from exc
+                raise MotionNotAccepted(f'FR3 Studio rejected the plane move (HTTP {exc.code})') from exc
         except (OSError, urllib.error.URLError) as exc:
             raise RuntimeError(f'FR3 Studio did not accept the plane move: {exc}') from exc
         if not result.get('accepted'):
-            raise RuntimeError(result.get('error', 'FR3 Studio rejected the plane move'))
+            raise MotionNotAccepted(result.get('error', 'FR3 Studio rejected the plane move'))
+        return result
+
+    def align_orientation(self, state, target_rpy):
+        """Ask Studio to align the TCP at its current XYZ without translation."""
+        return self.move_to_plane(state, state['plane_xyz'], target_rpy, orientation_only=True)
+
+    def move_blended_route(self, state, poses, speed_percent, blend_radius_mm=10., *, segment_limit_mm=100.):
+        """Submit a reviewed base-TCP route to FR3 Studio's blended MoveL worker."""
+        descriptor = self.descriptor()
+        if state.get('token') is not None and descriptor['token'] != state['token']:
+            raise MotionNotAccepted('FR3 Studio session changed before sending the transport route')
+        request_data = json.dumps(dict(
+            token=descriptor['token'], action='blended_route',
+            plane_signature=state['plane_signature'], expected_tcp=state['tcp'],
+            poses=poses, speed=float(speed_percent), blend_radius=float(blend_radius_mm),
+            segment_limit_mm=float(segment_limit_mm))).encode()
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{int(descriptor['port'])}/v1/blended-route",
+            data=request_data, headers={'Content-Type': 'application/json'}, method='POST')
+        try:
+            with urllib.request.urlopen(request, timeout=4.) as response:
+                result = json.loads(response.read(65536))
+        except urllib.error.HTTPError as exc:
+            try:
+                result = json.loads(exc.read(65536))
+            except Exception:
+                raise MotionNotAccepted(f'FR3 Studio rejected the transport route (HTTP {exc.code})') from exc
+        except (OSError, urllib.error.URLError) as exc:
+            raise RuntimeError(f'FR3 Studio did not accept the transport route: {exc}') from exc
+        if not result.get('accepted'):
+            raise MotionNotAccepted(result.get('error', 'FR3 Studio rejected the transport route'))
         return result

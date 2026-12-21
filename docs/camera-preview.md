@@ -340,12 +340,127 @@ correction: it does not recapture the image or measure the remaining visual
 error after motion. The operator must review the straight path and confirm the
 board is retained before running it; verify fixture seating independently.
 
+### Supervised one-board cycle
+
+Open **Supervised pick/place cycle** from PCB backtracking. The active
+production profile must contain the pickup vision template, taught nozzle
+target and destination fixture baseline. Jog the nozzle to the desired PCB
+touch position and use **Record current TCP as nozzle-touch Z**. This saves a
+signed relative workpiece-Z delta from the original vision snapshot, not an
+absolute planar coordinate. Add base-TCP transit waypoints by jogging to each
+clearance pose and capturing it. Jog to the desired stationary approach pose
+above the destination fixture, then click **Record current TCP as placement
+checkpoint** below the waypoint table. This captures the full base XYZ/RX/RY/RZ
+pose and displays its workpiece XYZ. It sends no robot motion. The checkpoint
+is appended after the last transit waypoint as the exact-stop endpoint; its Z
+and orientation are used as taught, without substituting the vision baseline's
+position or the pickup snapshot height.
+
+The checkpoint, speed, relative touch delta and route waypoints are saved in
+the active production profile and restored after restart. Existing profiles
+require a checkpoint to be taught before starting either cycle stage. Changing
+the checkpoint clears route review; changed plane/TCP/calibration identities
+require teaching it again. Review the final waypoint-to-checkpoint segment and
+fixture clearance, then check the review acknowledgement.
+
+After reaching the checkpoint with fresh stationary completion feedback, the
+cycle calls the same **Secondary fixture correction (carrying PCB)** algorithm
+and saved visual/fixture baseline as the standalone action. It holds the
+checkpoint's workpiece Z and corrects XY/yaw toward that baseline's placement
+target. Teaching a checkpoint does not reteach or relocate the vision baseline.
+Teach the checkpoint near the intended fixture target, within the secondary
+correction travel limits. Final descent remains manual.
+
+For stage **2 PCB held: ascend, transport and correct**, set **Transport segment
+travel limit** below the transport speed (1–1000 mm, default 100 mm). It saves
+automatically per profile and covers the distance from the current TCP to the
+first route point, every intermediate segment, and the final fixture segment.
+Changing it clears the route-review checkbox. Camera Preview, Studio and the
+worker enforce the same value; restart both apps after updating. This is
+separate from **Return-to-vision travel limit**. Relative pickup Z limits and
+secondary correction limits remain unchanged. Longer segments still use
+controller-blended MoveL with sequential IK and an exact-stop endpoint; they
+do not add obstacle avoidance.
+
+第二阶段的“运输单段行程上限”位于运输速度下方，范围 1–1000 mm、默认 100 mm，自动
+保存在当前生产配置中。覆盖当前 TCP 至首个路点、各中间段及夹具终点段。修改后须重新
+勾选路线确认；该值独立于返回拍照位置行程上限，不改变接触 Z 或二次校正的限制。
+
+After reviewing the route and checking the acknowledgement, **Start pickup
+stage** aligns TCP +Z to the planar calibration's taught normal pose, returns to
+the first calibrated XY/yaw capture, runs the existing one-image combined
+vision + nozzle-offset MoveL, and descends by relative workpiece Z. The cycle
+pauses at the touch pose. Confirm that the PCB is held (vacuum/gripper I/O is
+not controlled by this app) before clicking **PCB held: ascend, transport and
+correct**. The robot ascends using the inverse relative Z distance, then uses
+FR3 Studio's existing sequential-IK, controller-side blended MoveL route and
+exact-stop destination endpoint. Once over the fixture it runs the one-shot
+secondary correction and stops for supervised final descent.
+
+Relative pickup descent/ascent holds the live TCP attitude captured at dispatch,
+rather than moving back to a historical orientation lock. After completion the
+orientation lock is refreshed from the measured endpoint. The existing lock
+drift, capture-pose, travel and path checks still apply. A vertical-path error
+reports measured ΔX, ΔY, yaw drift, thresholds and Z progress. During travel,
+the lateral tracking envelope is 0.25 mm and yaw drift remains limited to
+0.15°. This accommodates small transient tracking deviations without relaxing
+the stationary endpoint requirement: 0.10 mm total XYZ error and 0.15° yaw
+error. A matching completed command outside that endpoint tolerance fails
+immediately; transport cannot start from it. The cycle status and launcher log
+identify ascent, blended transport and secondary correction separately, with
+start/completion and elapsed-time messages for pickup motions and ascent.
+
+During blended transport, Studio publishes TCP and safety status from the
+independent robot feedback socket, including while sequential IK or the final
+blocking MoveL occupies the command channel. The monitor makes no additional
+controller RPC calls and preserves each packet's receive timestamp. Feedback
+loss, stale packets, controller faults and tool/workpiece changes still fail
+the route and trigger Studio's independent stop path. Route progress never
+marks the motion complete; the matching worker reply and endpoint checks do.
+
+Motion handoffs use the matching Studio worker-completion ID together with a
+fresh, stationary endpoint snapshot. The completion records its feedback
+timestamp; the current snapshot must be at least that new, newer than the
+pre-move sample, motion-ready, and within the existing pose tolerances. The
+cycle proceeds on the first qualifying snapshot instead of waiting for three
+idle samples. Pending/mismatched outcomes cannot advance the cycle. Local
+status checks remain 150 ms apart while waiting; no extra controller polling
+is introduced. Legacy commands without motion IDs retain the conservative
+three-sample fallback. The rolling-shutter settling delay for iterative
+re-imaging remains; cycle motion-to-motion handoffs do not use it.
+
+循环使用匹配的命令完成 ID 和新鲜、静止且到位的反馈继续下一步，不再额外等待三次空闲
+采样。完成事件绑定反馈时间戳；会话、TCP、平面、权限、位置容差、取消和超时检查保留。
+等待期间仍每 150 ms 读取本地状态，不增加控制器 RPC 轮询频率。
+
+The cycle never sends an absolute pickup Z target, never releases the PCB, and
+does not automate final descent or fixture insertion. Stop/cancel requests use
+FR3 Studio's stop path; an uncertain in-flight command is not retried. Review
+clearance for the complete path, especially blended corners, and keep physical
+robot stop access available. Begin with low transport speed and raise it only
+after supervised trials. Camera Preview and FR3 Studio must both be restarted
+to load the new authenticated route/orientation bridge support.
+
+“受监督取放循环”在当前生产配置内保存相对接触 Z、基坐标 TCP 中转路点和 MoveL 速度。
+先记录吸嘴接触点相对原拍照 Z 的工件 Z 差值，再示教安全中转路点。取料阶段对齐 TCP +Z，
+返回首个平面标定位置，执行已有的单次 3 + 5 合并视觉运动，并按相对 Z 下降。应用会暂停，
+等待操作员确认 PCB 已被吸住；本程序不控制真空/夹爪。确认后按相反相对 Z 上升，通过 FR3
+Studio 的顺序 IK 和控制器端 MoveL 拐角平滑路线到达夹具上方，执行一次二次视觉校正，
+随后停止并由操作员手动完成最终下降。请低速开始并检查整个路径及平滑拐角的安全间隙。
+
 “Record destination fixture baseline” 记录 PCB 完全入夹具后的目标 PCB/TCP 相对位姿，保存在
 当前生产配置中。运输阶段在夹具附近且相机能看到 PCB 纹理时，运行“Secondary fixture
 correction”。它允许局部 PCB 画面，但要求比例差不超过 5%，并且只发送一条不超过
 10 mm / ±10° 的工件坐标 XY/偏航 MoveL；保持当前 Z，不下降、不松夹爪、不复拍验证。
 当前吸嘴/PCB 配置已实测确认精度可接受，继续共用平面标定，无需专用手眼标定。
 若后续高度或安装位置改变，需要重新验证精度。
+
+The planar calibration page's **Z tolerance** and **max correction** controls
+are stored automatically in the active production profile whenever changed.
+They are restored when that profile is activated and the page is reopened.
+Existing profiles without these values use the original defaults: 0.5 mm Z
+tolerance and 2.0 mm maximum correction. These limits belong to the product
+profile's verification workflow; the shared planar transform remains global.
 
 “3 + 5 合并运动（不复拍）”只采集一次图像，将视觉校正与示教吸嘴 XY/偏航偏移
 合成为一条直线 MoveL，保持当前拍照 Z。机器人反馈确认到位，但不复拍验证、不迭代；
@@ -464,8 +579,14 @@ pickup pose.
 The confirmation dialog shows the target pose. This is a real robot move; check
 the nozzle, PCB and path clearance before accepting. Studio requires the current
 verified TCP/base workpiece and Cartesian motion to be ready. The target must be
-inside the workpiece plane bounds and within the 100 mm linear and 20 degree
-orientation limits for one move. Jog closer first if needed. The app waits for
+inside the workpiece plane bounds and within the profile's **Return-to-vision
+travel limit** and the 20 degree orientation limit for one move. Adjust the
+control above button 4 in PCB backtracking (1–1000 mm, default 100 mm); it saves
+automatically and also applies to the supervised cycle's initial return.
+This permits a longer straight MoveL, without adding obstacle avoidance. Other
+jog, nozzle-offset and transit-segment caps are unchanged. The GUI and worker
+both recheck the chosen limit. Restart Camera Preview and Studio after updating.
+The app waits for
 fresh stopped feedback at the full pivot pose. It does not operate vacuum or
 pick a part.
 
@@ -475,5 +596,7 @@ pick a part.
 
 确认窗口会显示目标位姿。这是真实机器人运动；执行前请检查吸嘴、PCB 和路径空间。
 Studio 必须已验证 TCP/基工件坐标并启用笛卡尔运动。目标须在工件平面行程内，单次平移
-不超过 100 mm、姿态变化不超过 20°；超出时请先手动靠近。程序会等待新鲜的停止反馈
+不超过当前配置的“返回拍照位置行程上限”（按钮 4 上方，1–1000 mm，默认 100 mm，
+自动保存），姿态变化不超过 20°。该值也用于循环的初始返回，仍为直线运动，无自动避障。
+程序会等待新鲜的停止反馈
 确认到达完整偏航轴心位姿，不会控制真空或执行取料。

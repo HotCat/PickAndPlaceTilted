@@ -59,6 +59,9 @@ def receive_feedback(robot, state_type):
                 # firmware can append fields before the wire checksum; copy
                 # only the SDK's known prefix, just as its accessors expect.
                 state = state_type.from_buffer_copy(packet)
+                # Readers doing no RPC must see the packet and its receive
+                # timestamp as one immutable pair, never old data with new age.
+                robot._fr3_feedback_sample = (state, time.monotonic())
                 robot.robot_state_pkg = state
                 robot._fr3_feedback_at = time.monotonic()
     except (OSError, ValueError) as exc:

@@ -90,6 +90,13 @@ def test_camera_bridge_requires_explicit_unfocused_permission(tmp_path, monkeypa
         snapshot = window.robot_link_snapshot()
         assert snapshot['motion_ready'] is True
         assert snapshot['camera_focus_authorized'] is True
+        # Stopped telemetry does not imply the worker released its command.
+        window.client.pending = (27, 'move', time.monotonic())
+        snapshot = window.robot_link_snapshot()
+        assert snapshot['controller_stopped'] is True
+        assert snapshot['capture_ready'] is False
+        assert snapshot['capture_blockers'] == ['wait for the current Studio command to finish']
+        window.client.pending = None
     finally:
         window.connected = False
         window.close()
@@ -138,6 +145,51 @@ def test_camera_bridge_rechecks_saved_workpiece_z_before_move(tmp_path, monkeypa
         app.processEvents()
 
 
+@pytest.mark.parametrize('motion_frame', [0, 1])
+@pytest.mark.parametrize('dz', [-4., 4.])
+def test_camera_vertical_move_preserves_live_attitude_in_tilted_plane(tmp_path, monkeypatch, motion_frame, dz):
+    from concurrent.futures import Future
+    from fr3_cartesian.geometry import rpy, rotate_about_axis
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'vertical-attitude.ini'), QSettings.IniFormat), backend='simulator')
+    plane = Plane.teach('tilted', [[100, 200, 300], [200, 200, 300], [100, 280, 360]])
+    attitude = rpy(np.asarray(plane.basis))
+    xyz = [20., 20., 30.]
+    tcp = [*plane.to_base(xyz), *attitude]
+    snapshot = dict(motion_ready=True, plane_signature='tilted', plane_xyz=xyz, tcp=tcp, tcp_rpy=list(attitude))
+    sent = []
+    try:
+        window.motion_frame.setCurrentIndex(motion_frame)
+        window.base_linear_limit.setValue(5.)
+        window.orientation = rotate_about_axis(attitude, np.asarray(plane.basis)[:, 2], .3)
+        monkeypatch.setattr(window, 'robot_link_snapshot', lambda: snapshot)
+        monkeypatch.setattr(window, 'current_plane', lambda: plane)
+        monkeypatch.setattr(window, 'send_move', lambda *args, **kwargs: sent.append((args, kwargs)) or True)
+        response = Future()
+        window.camera_link_move_requested(dict(plane_signature='tilted', expected_tcp=tcp,
+            dx_mm=0., dy_mm=0., dz_mm=dz, expected_z_mm=30., coordinate_frame='workpiece'), response)
+        assert response.result()['accepted']
+        args, kwargs = sent[0]
+        target = [20., 20., 30.+dz]
+        np.testing.assert_allclose(args[0], target if motion_frame == 0 else plane.to_base(target))
+        np.testing.assert_allclose(kwargs['orientation'], attitude)
+        assert window.camera_motion['kind'] == 'relative_z'
+        # Keep existing lock-drift, captured-pose and per-move distance gates.
+        for failure in ('lock', 'stale_pose', 'distance'):
+            window.orientation = rotate_about_axis(attitude, np.asarray(plane.basis)[:, 2],
+                                                   1.1 if failure == 'lock' else .3)
+            expected = list(tcp)
+            if failure == 'stale_pose': expected[0] += .2
+            rejected = Future()
+            window.camera_link_move_requested(dict(plane_signature='tilted', expected_tcp=expected,
+                dx_mm=0., dy_mm=0., dz_mm=6. if failure == 'distance' else dz,
+                expected_z_mm=30., coordinate_frame='workpiece'), rejected)
+            assert not rejected.result()['accepted']
+        assert len(sent) == 1
+    finally:
+        window.connected = False; window.close(); app.processEvents()
+
+
 def test_camera_bridge_accepts_bounded_move_to_first_xy_pose(tmp_path, monkeypatch):
     from concurrent.futures import Future
     from fr3_cartesian.worker import Session
@@ -178,6 +230,101 @@ def test_camera_bridge_accepts_bounded_move_to_first_xy_pose(tmp_path, monkeypat
         window.connected = False
         window.close()
         app.processEvents()
+
+
+def test_camera_bridge_queues_profiled_blended_transport_route(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from fr3_cartesian.worker import Session
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'camera-route.ini'), QSettings.IniFormat), backend='simulator')
+    submitted = []
+    try:
+        plane = Plane.teach('cycle plane', [[0, 0, 0], [100, 0, 0], [0, 100, 0]])
+        window.current_plane = lambda: plane
+        window.connected = True
+        window.client.simulation = False
+        window.state = Session().read()
+        window.state.update(tcp=[20., 20., 40., 180., 0., 0.], safe=True, errors=[0, 0], enabled=True,
+                            stopped=True, program_stopped=True, mode=1, user=0, tool=1)
+        window.state_time = time.monotonic()
+        window.tool_applied = True
+        window.orientation = [180., 0., 0.]
+        window.axes_verified.setChecked(True)
+        window.arm.blockSignals(True); window.arm.setChecked(True); window.arm.blockSignals(False)
+        window.camera_unfocused_motion.setChecked(True)
+        monkeypatch.setattr(window, 'isActiveWindow', lambda: False)
+        monkeypatch.setattr(window.client, 'call', lambda method, args: submitted.append((method, args)) or True)
+        snapshot = window.robot_link_snapshot()
+        request = {'action': 'blended_route', 'plane_signature': snapshot['plane_signature'],
+                   'expected_tcp': snapshot['tcp'], 'poses': [[30., 30., 50., 180., 0., 0.]],
+                   'speed': 4., 'blend_radius': 10.}
+        future = Future()
+        window.camera_link_move_requested(request, future)
+        assert future.result()['accepted'] is True
+        assert submitted[0][0] == 'move_blended_route'
+        assert submitted[0][1]['poses'] == request['poses']
+        assert submitted[0][1]['speed'] == 4.
+        assert window.camera_motion['kind'] == 'blended_route'
+
+        invalid = Future()
+        window.camera_link_move_requested(dict(request, speed=101.), invalid)
+        assert invalid.result()['accepted'] is False
+        assert len(submitted) == 1
+        long_route = dict(request, poses=[[270., 20., 40., 180., 0., 0.],
+                                         [520., 20., 40., 180., 0., 0.]])
+        for limit in [100., 200., 0., 1001., float('nan')]:
+            rejected = Future()
+            window.camera_link_move_requested(dict(long_route, segment_limit_mm=limit), rejected)
+            assert not rejected.result()['accepted']
+        assert len(submitted) == 1
+        accepted = Future()
+        window.camera_link_move_requested(dict(long_route, segment_limit_mm=300.), accepted)
+        assert accepted.result()['accepted']
+        assert submitted[-1][1]['segment_limit_mm'] == 300.
+    finally:
+        window.connected = False
+        window.close(); app.processEvents()
+
+
+def test_camera_bridge_aligns_tcp_orientation_in_place_before_vision_return(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from fr3_cartesian.worker import Session
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'camera-align.ini'), QSettings.IniFormat), backend='simulator')
+    sent = []
+    try:
+        plane = Plane.teach('cycle plane', [[0, 0, 0], [100, 0, 0], [0, 100, 0]])
+        window.current_plane = lambda: plane
+        window.connected = True
+        window.client.simulation = False
+        window.state = Session().read()
+        window.state.update(tcp=[20., 20., 40., 180., 2., 0.], safe=True, errors=[0, 0], enabled=True,
+                            stopped=True, program_stopped=True, mode=1, user=0, tool=1)
+        window.state_time = time.monotonic()
+        window.tool_applied = True
+        window.orientation = [180., 2., 0.]
+        window.axes_verified.setChecked(True)
+        window.arm.blockSignals(True); window.arm.setChecked(True); window.arm.blockSignals(False)
+        window.camera_unfocused_motion.setChecked(True)
+        monkeypatch.setattr(window, 'isActiveWindow', lambda: False)
+        monkeypatch.setattr(window, 'send_move', lambda *args, **kwargs: sent.append((args, kwargs)) or True)
+        snapshot = window.robot_link_snapshot()
+        request = {'plane_signature': snapshot['plane_signature'], 'target_plane_xyz': snapshot['plane_xyz'],
+                   'target_rpy': [180., 0., 0.], 'orientation_only': True,
+                   'expected_tcp': snapshot['tcp']}
+        accepted = Future()
+        window.camera_link_move_requested(request, accepted)
+        assert accepted.result()['accepted'] is True
+        assert len(sent) == 1 and sent[0][1]['orientation'] == [180., 0., 0.]
+        assert sent[0][1]['reviewed_pose'] is True
+        assert window.orientation_alignment_pending
+        rejected = Future()
+        window.camera_link_move_requested(dict(request, target_plane_xyz=[21., 20., 40.]), rejected)
+        assert rejected.result()['accepted'] is False
+        assert len(sent) == 1
+    finally:
+        window.connected = False
+        window.close(); app.processEvents()
 
 
 def test_camera_yaw_move_updates_orientation_lock_for_following_xy_move(tmp_path, monkeypatch):
@@ -1364,6 +1511,14 @@ def test_camera_bridge_accepts_reviewed_yaw_pivot_pose_and_updates_orientation_l
         reject = Future(); window.camera_link_move_requested(dict(request, target_rpy=[180., 0., 25.]), reject)
         assert not reject.result()['accepted']
         assert len(sent) == 1
+        longer = dict(request, target_plane_xyz=[255., 5., 30.], return_travel_limit_mm=300.)
+        accepted = Future(); window.camera_link_move_requested(longer, accepted)
+        assert accepted.result()['accepted']
+        assert sent[-1][1]['return_travel_limit_mm'] == 300.
+        denied = Future()
+        window.camera_link_move_requested(dict(longer, return_travel_limit_mm=200.), denied)
+        assert not denied.result()['accepted']
+        assert len(sent) == 2
     finally:
         window.connected = False; window.close(); app.processEvents()
 
@@ -1384,6 +1539,67 @@ def test_camera_move_outcome_publishes_worker_refusal_with_matching_id(tmp_path)
         window.accept_camera_motion(next_response, message='Queued')
         assert next_response.result()['motion_id'] != first_id
         assert window.robot_link_snapshot()['camera_motion']['status'] == 'pending'
+    finally:
+        window.close(); app.processEvents()
+
+
+def test_send_return_move_forwards_profile_limit_to_worker(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'return-limit.ini'), QSettings.IniFormat), backend='simulator')
+    plane = Plane.teach('return', [[0, 0, 0], [100, 0, 0], [0, 100, 0]])
+    sent = []
+    try:
+        window.motion_frame.setCurrentIndex(0)
+        window.state = {'tcp': [0., 0., 20., 180., 0., 0.]}
+        window.state_time = time.monotonic()
+        monkeypatch.setattr(window, 'current_plane', lambda: plane)
+        monkeypatch.setattr(window, 'limits', lambda: [[-1000., 1000.]]*3)
+        monkeypatch.setattr(window, 'refresh', lambda: None)
+        monkeypatch.setattr(window.client, 'call', lambda method, args: sent.append((method, args)) or True)
+        window.arm.blockSignals(True); window.arm.setChecked(True); window.arm.blockSignals(False)
+        assert window.send_move([250., 0., 20.], orientation=[180., 0., 0.],
+                                reviewed_pose=True, return_travel_limit_mm=300.)
+        assert sent[0][0] == 'move'
+        assert sent[0][1]['return_travel_limit_mm'] == 300.
+        assert not window.send_move([350., 0., 20.], orientation=[180., 0., 0.],
+                                    reviewed_pose=True, return_travel_limit_mm=300.)
+        assert len(sent) == 1
+    finally:
+        window.state = None
+        window.close(); app.processEvents()
+
+
+@pytest.mark.parametrize('method,kind', [('move', None), ('move', 'relative_z'),
+                                       ('move_blended_route', 'blended_route')])
+def test_camera_completion_carries_its_endpoint_feedback_timestamp(tmp_path, method, kind):
+    from fr3_cartesian.worker import Session
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'completion-feedback.ini'), QSettings.IniFormat),
+                        backend='simulator')
+    try:
+        window.camera_motion = dict(id=9, status='pending', kind=kind)
+        feedback = Session().read()
+        window.completed('move_state', feedback)
+        assert window.camera_motion['status'] == 'pending'
+        assert 'feedback_time' not in window.camera_motion
+        window.completed(method, feedback)
+        if kind == 'relative_z':
+            assert window.orientation == feedback['tcp'][3:]
+            assert window.saved_orientation == feedback['tcp'][3:]
+        completion = dict(window.camera_motion)
+        assert completion == dict(id=9, status='completed', kind=kind, feedback_time=window.state_time)
+        snapshot = window.robot_link_snapshot()
+        assert snapshot['feedback_time'] == completion['feedback_time']
+        # Later idle telemetry must not make an old completion look newer.
+        window.completed('read', feedback)
+        assert window.camera_motion == completion
+        assert window.state_time >= completion['feedback_time']
+        # Replaying an old transport packet cannot refresh its receive age.
+        old = time.monotonic()-2.
+        window.completed('move_state', dict(feedback, feedback_received_at=old))
+        assert window.state_time == old
+        assert not window.robot_link_snapshot()['fresh']
+        assert window.camera_motion == completion
     finally:
         window.close(); app.processEvents()
 

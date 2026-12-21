@@ -7,6 +7,7 @@ import pytest
 
 from pcbvision.backtracking import (AlignmentRunner, correction, rotation, validate_state,
                                     build_pickup_offset)
+from pcbvision.robot_link_client import MotionNotAccepted
 
 
 class Scene:
@@ -23,6 +24,7 @@ class Scene:
         self.stops = 0
         self.ticks = 0
         self.t = 0.
+        self.route_motion_id = 1
         self.j = -rotation(self.ref) @ np.linalg.inv(self.C)
         # A stationary fiducial orbit independently determines the yaw basis.
         v = rotation(-self.ref) @ np.array([4., 5.])
@@ -50,8 +52,8 @@ class Scene:
     def state(self):
         self.ticks += 1
         return dict(token='session', tool_signature='tool', fresh=True, safe=True, real_robot=True,
-                    camera_motion_capabilities=['coordinated_xy_yaw', 'motion_outcomes', 'planar_yaw_pivot_return', 'single_nozzle_offset'],
-                    camera_motion=dict(id=1, status='completed'),
+                    camera_motion_capabilities=['coordinated_xy_yaw', 'motion_outcomes', 'planar_yaw_pivot_return', 'single_nozzle_offset', 'camera_orientation_alignment', 'blended_transport_route'],
+                    camera_motion=dict(id=self.route_motion_id, status='completed', kind='blended_route'),
                     capture_ready=True, motion_ready=True, stopped=True, controller_stopped=True,
                     plane_signature='plane',
                     plane_xyz=self.tcp.tolist(), tcp_rpy=[0., 0., self.yaw],
@@ -59,9 +61,12 @@ class Scene:
                     plane=dict(origin=[0., 0., 0.], basis=np.eye(3).tolist()),
                     feedback_time=self.ticks, linear_travel_limit_mm=5., rotation_travel_limit_deg=6.)
 
-    def move_relative(self, state, dx, dy, **kwargs):
+    def move_relative(self, state, dx, dy, dz=0., **kwargs):
+        kwargs.setdefault('yaw_delta_deg', 0.)
+        kwargs['dz_mm'] = dz
         self.commands.append((dx, dy, kwargs))
         self.tcp[:2] += [dx, dy]
+        self.tcp[2] += dz
         self.yaw += kwargs['yaw_delta_deg']
         return {'accepted': True}
 
@@ -71,6 +76,19 @@ class Scene:
         self.commands.append(('pickup', list(xyz), list(rpy)))
         return {'accepted': True, 'motion_id': 1}
 
+    def align_orientation(self, state, rpy):
+        self.yaw = float(rpy[2])
+        self.commands.append(('orient', list(rpy)))
+        return {'accepted': True, 'motion_id': 1}
+
+    def move_blended_route(self, state, poses, speed_percent, blend_radius_mm=10.):
+        self.route_motion_id += 1
+        pose = poses[-1]
+        self.tcp[:] = pose[:3]
+        self.yaw = float(pose[5])
+        self.commands.append(('route', poses, speed_percent, blend_radius_mm))
+        return {'accepted': True, 'motion_id': self.route_motion_id}
+
     def stop(self): self.stops += 1
     def sleep(self, delay): self.t += delay
     def clock(self): return self.t
@@ -78,6 +96,11 @@ class Scene:
     def runner(self, monkeypatch, **kwargs):
         monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose', lambda frame, *args, **kwargs: frame)
         return AlignmentRunner(self.context, self, self.image, clock=self.clock, pause=self.sleep, **kwargs)
+
+
+def placement_checkpoint(scene):
+    from pcbvision.backtracking import build_placement_checkpoint
+    return build_placement_checkpoint(scene.context, scene.state())
 
 
 def secondary_baseline(scene):
@@ -111,6 +134,279 @@ def test_secondary_fixture_baseline_captures_partial_view_without_motion(monkeyp
     assert saved['capture_yaw_deg'] == pytest.approx(17.)
     assert result is pose
     assert not scene.commands and scene.stops == 0
+
+
+def test_cycle_z_touch_and_ascent_are_relative_workpiece_moves(monkeypatch):
+    scene = Scene()
+    runner = scene.runner(monkeypatch)
+    down = runner.move_relative_z(-12.)
+    assert down['commands'] == 3  # Each request stays within Studio's 5 mm travel cap.
+    assert scene.tcp[2] == pytest.approx(38.)
+    assert all(entry[2]['coordinate_frame'] == 'workpiece' for entry in scene.commands)
+    assert sum(entry[2]['dz_mm'] for entry in scene.commands) == pytest.approx(-12.)
+    runner.move_relative_z(12.)
+    assert scene.tcp[2] == pytest.approx(50.)
+    assert sum(entry[2]['dz_mm'] for entry in scene.commands) == pytest.approx(0.)
+    assert all(abs(entry[2]['dz_mm']) <= 5. for entry in scene.commands)
+
+
+@pytest.mark.parametrize('delta', [-4., 4.])
+@pytest.mark.parametrize('tracking_xy', [(0., 0.), (-.0917, .0597), (.24, 0.)])
+def test_cycle_z_move_accepts_measured_progress_before_endpoint(delta, tracking_xy):
+    s = Scene()
+    original_state = s.state
+    target_z = [None]
+
+    def move(state, dx, dy, dz, **kwargs):
+        target_z[0] = s.tcp[2] + dz
+        s.commands.append(dz)
+        return dict(accepted=True, motion_id=1)
+
+    def state():
+        if target_z[0] is not None:
+            s.tcp[2] += np.clip(target_z[0]-s.tcp[2], -.4, .4)
+            # Replay the reported ascent deviation only during travel. The
+            # stationary endpoint must still meet the original 0.1 mm limit.
+            s.tcp[:2] = tracking_xy if abs(s.tcp[2]-target_z[0]) > 1e-6 else (0., 0.)
+        result = original_state()
+        if target_z[0] is not None and abs(s.tcp[2]-target_z[0]) > 1e-6:
+            result.update(capture_ready=False, motion_ready=False, controller_stopped=False,
+                          camera_motion=dict(id=1, status='pending'))
+        return result
+
+    s.move_relative, s.state = move, state
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    runner.move_relative_z(delta)
+    assert s.tcp[2] == pytest.approx(50.+delta)
+    assert s.commands == [delta] and s.stops == 0
+
+
+@pytest.mark.parametrize('endpoint_error', [(-.0917, .0597, 0.), (0., 0., .11)])
+def test_cycle_z_completed_endpoint_still_requires_point_one_mm(endpoint_error):
+    s = Scene()
+    original_move = s.move_relative
+
+    def move(*args, **kwargs):
+        original_move(*args, **kwargs)
+        s.tcp += endpoint_error
+        return dict(accepted=True, motion_id=1)
+
+    s.move_relative = move
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    # The first bounded segment fails; no second segment or transport is sent.
+    with pytest.raises(ValueError, match='Relative Z endpoint outside tolerance:.*limit 0.1000 mm'):
+        runner.move_relative_z(-8.)
+    assert len(s.commands) == 1 and s.stops == 1
+    assert s.t == 0.  # A matching completed endpoint must not time out for 45 s.
+
+
+@pytest.mark.parametrize('failure', ['z_overshoot', 'xy', 'yaw', 'stale', 'unsafe', 'cancel'])
+def test_cycle_z_move_stops_on_path_or_feedback_failure(failure):
+    s = Scene()
+    original_state = s.state
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+
+    def state():
+        if s.commands:
+            if failure == 'z_overshoot':
+                s.tcp[2] = 44.  # command ends at Z=46
+            elif failure == 'xy':
+                s.tcp[0] = .251
+            elif failure == 'yaw':
+                s.yaw += .3
+            elif failure == 'cancel':
+                runner.cancel.set()
+        result = original_state()
+        if s.commands and failure in ('stale', 'unsafe'):
+            result['fresh' if failure == 'stale' else 'safe'] = False
+        return result
+
+    s.state = state
+    with pytest.raises(ValueError) as error:
+        runner.move_relative_z(-4.)
+    if failure in ('xy', 'yaw'):
+        text = str(error.value)
+        assert 'ΔX=' in text and 'ΔY=' in text and 'Δyaw=' in text
+        assert 'tracking limit 0.2500 mm' in text and 'limit ±0.1500°' in text
+        assert 'Z start=' in text and 'target=' in text
+    assert len(s.commands) == 1 and s.stops == 1
+
+
+def test_cycle_does_not_send_stop_when_studio_explicitly_rejects_z_move():
+    scene = Scene()
+    runner = AlignmentRunner(scene.context, scene, scene.image,
+                             clock=scene.clock, pause=scene.sleep)
+    scene.move_relative = lambda *args, **kwargs: (_ for _ in ()).throw(
+        MotionNotAccepted('FR3 Studio did not accept the relative move'))
+    with pytest.raises(MotionNotAccepted, match='did not accept'):
+        runner.move_relative_z(-8.)
+    # An explicit refusal proves no command was queued. A Stop here would
+    # unnecessarily disarm Cartesian motion after a completed prior stage.
+    assert scene.stops == 0
+
+
+def test_readiness_error_names_unfocused_camera_permission():
+    scene = Scene()
+    state = scene.state()
+    state.update(motion_ready=False, cartesian_enabled=True, axes_verified=True,
+                 camera_focus_authorized=False)
+    with pytest.raises(ValueError, match='allow reviewed camera motion while FR3 Studio is unfocused'):
+        validate_state(state, scene.planar, motion=True)
+
+
+def test_readiness_error_reports_studio_command_ownership():
+    scene = Scene()
+    state = dict(scene.state(), capture_ready=False,
+                 capture_blockers=['wait for the current Studio command to finish'])
+    with pytest.raises(ValueError, match='current Studio command'):
+        validate_state(state, scene.planar, motion=True)
+
+
+def test_cycle_aligns_plane_orientation_before_returning_to_calibrated_vision_pose():
+    scene = Scene()
+    scene.tcp[:] = [5., 0., 50.]
+    scene.yaw = 20.
+    runner = AlignmentRunner(scene.context, scene, lambda: None,
+                             clock=scene.clock, pause=scene.sleep)
+    result = runner.align_and_return_to_vision()
+    assert scene.commands[0][0] == 'orient'
+    assert scene.commands[1][0] == 'pickup'
+    assert scene.tcp.tolist() == [0., 0., 50.]
+    assert scene.yaw == pytest.approx(17.)
+    assert result['pivot_xyz'] == [0., 0., 50.]
+
+
+def test_cycle_transport_uses_blended_base_route_then_secondary_fixture_check(monkeypatch):
+    scene = Scene()
+    stages = []
+    baseline = secondary_baseline(scene)
+    monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose',
+                        lambda frame, *args, **kwargs: frame)
+    runner = AlignmentRunner(scene.context, scene, scene.image,
+                             clock=scene.clock, pause=scene.sleep, stage_report=stages.append)
+    route = [[10., 0., 50., 0., 0., 17.]]
+    result = runner.transport_to_fixture(baseline, route, 4., placement_checkpoint=placement_checkpoint(scene))
+    route_call = next(command for command in scene.commands if command[0] == 'route')
+    assert route_call[1][0] == route[0]
+    assert route_call[1][-1][:3] == [0., 0., 50.]
+    assert route_call[2:] == (4., 10.)
+    assert result['skipped'] and result['post_checked'] is False
+    assert scene.stops == 0
+    assert stages == [
+        'Blended transport: validating route and fixture approach',
+        'Blended transport: moving to fixture approach',
+        'Blended transport: completed; stationary fixture endpoint verified',
+        'Secondary fixture correction: capturing, measuring and correcting',
+        'Secondary fixture correction: completed',
+    ]
+
+
+def test_transport_exact_endpoint_is_checkpoint_not_vision_baseline():
+    s = Scene()
+    baseline = secondary_baseline(s)
+    baseline_before = copy.deepcopy(baseline)
+    checkpoint = placement_checkpoint(s)
+    checkpoint['tcp_base'] = [2., -1., 55., 0., 0., 19.]
+    checkpoint['plane_xyz'] = [2., -1., 55.]
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    seen = []
+
+    def correct(saved):
+        # Only after route completion, call precisely the standalone algorithm
+        # with its original image/fixture baseline, at the taught checkpoint Z.
+        seen.append(s.state())
+        assert saved is baseline
+        assert s.tcp.tolist() == checkpoint['tcp_base'][:3]
+        assert s.yaw == 19.
+        return 'corrected'
+
+    runner.correct_secondary_fixture = correct
+    route = [[10., 0., 52., 0., 0., 18.]]
+    result = runner.transport_to_fixture(baseline, route, 4., placement_checkpoint=checkpoint)
+    assert result == 'corrected' and len(seen) == 1
+    assert s.commands[0][1] == route + [checkpoint['tcp_base']]
+    assert baseline == baseline_before
+
+
+@pytest.mark.parametrize('change', ['missing', 'fingerprint', 'plane_signature', 'tool_signature'])
+def test_transport_refuses_missing_or_stale_checkpoint_without_motion(change):
+    s = Scene()
+    baseline = secondary_baseline(s)
+    checkpoint = placement_checkpoint(s)
+    if change == 'missing':
+        checkpoint = None
+    else:
+        checkpoint[change] = 'changed'
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    with pytest.raises(ValueError, match='[Pp]lacement checkpoint'):
+        runner.transport_to_fixture(baseline, [], 4., placement_checkpoint=checkpoint)
+    assert not s.commands and s.stops == 0
+
+
+@pytest.mark.parametrize('field,value', [('fresh', False), ('safe', False), ('controller_stopped', False),
+                                        ('capture_ready', False), ('tool_signature', 'other'),
+                                        ('plane_signature', 'other')])
+def test_placement_checkpoint_teaching_requires_stationary_verified_feedback(field, value):
+    from pcbvision.backtracking import build_placement_checkpoint
+    s = Scene()
+    with pytest.raises(ValueError):
+        build_placement_checkpoint(s.context, dict(s.state(), **{field: value}))
+    assert not s.commands
+
+
+@pytest.mark.parametrize('limit,ok', [(100., False), (249., False), (250., True), (400., True)])
+def test_transport_profile_limit_covers_start_via_and_fixture_segments(limit, ok):
+    s = Scene()
+    baseline = secondary_baseline(s)
+    baseline['capture_xyz'][0] = 750.
+    baseline['capture_tcp_base'][0] = 750.
+    checkpoint = placement_checkpoint(s)
+    checkpoint['tcp_base'][0] = checkpoint['plane_xyz'][0] = 750.
+    original = s.state
+    def state():
+        result = original()
+        result['camera_motion_capabilities'].append('configurable_transport_limit')
+        return result
+    s.state = state
+    send = s.move_blended_route
+    limits = []
+    def move(state, poses, speed, blend_radius_mm=10., **kwargs):
+        limits.append(kwargs.get('segment_limit_mm', 100.))
+        return send(state, poses, speed, blend_radius_mm)
+    s.move_blended_route = move
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    corrected = []
+    runner.correct_secondary_fixture = lambda baseline: corrected.append(True) or 'corrected'
+    route = [[250., 0., 50., 0., 0., 17.], [500., 0., 50., 0., 0., 17.]]
+    if ok:
+        assert runner.transport_to_fixture(baseline, route, 4., segment_limit_mm=limit,
+                                           placement_checkpoint=checkpoint) == 'corrected'
+        assert limits == [limit] and corrected == [True]
+    else:
+        with pytest.raises(ValueError, match='Transport segment'):
+            runner.transport_to_fixture(baseline, route, 4., segment_limit_mm=limit,
+                                        placement_checkpoint=checkpoint)
+        assert not s.commands and not corrected
+    assert s.stops == 0
+
+
+@pytest.mark.parametrize('limit', [0., 1001., float('inf'), float('nan')])
+def test_invalid_transport_limit_never_dispatches(limit):
+    s = Scene(); baseline = secondary_baseline(s)
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    with pytest.raises(ValueError, match='Transport segment'):
+        runner.transport_to_fixture(baseline, [], 4., segment_limit_mm=limit,
+                                    placement_checkpoint=placement_checkpoint(s))
+    assert not s.commands and s.stops == 0
+
+
+def test_custom_transport_limit_requires_updated_studio():
+    s = Scene(); baseline = secondary_baseline(s)
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    with pytest.raises(ValueError, match='Restart FR3 Studio'):
+        runner.transport_to_fixture(baseline, [], 4., segment_limit_mm=300.,
+                                    placement_checkpoint=placement_checkpoint(s))
+    assert not s.commands and s.stops == 0
 
 
 @pytest.mark.parametrize('mirrored', [False, True])
@@ -267,6 +563,59 @@ def test_stationary_old_feedback_never_counts_as_completed(monkeypatch):
     with pytest.raises(ValueError, match='45 seconds'): s.runner(monkeypatch).align()
     assert len(s.commands) == 1
     assert s.stops == 1
+
+
+@pytest.mark.parametrize('kind', ['correction', 'pivot'])
+def test_matching_completion_hands_off_on_first_fresh_endpoint(kind):
+    s = Scene()
+    before = s.state()
+    endpoint = dict(before, feedback_time=before['feedback_time']+1,
+                    camera_motion=dict(id=7, status='completed',
+                                       feedback_time=before['feedback_time']+1))
+    reads = []
+    if kind == 'pivot':
+        s.tcp[0] = 4.
+        before.update(plane_xyz=s.tcp.tolist(), tcp=[*s.tcp, 0., 0., s.yaw])
+        sent = []
+        s.move_to_plane = lambda *args: sent.append(True) or dict(accepted=True, motion_id=7)
+        s.state = lambda: (reads.append(True) or endpoint) if sent else before
+    else:
+        s.state = lambda: reads.append(True) or endpoint
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    runner.token, runner.tool = before['token'], before['tool_signature']
+    runner.motion_in_flight = True
+    if kind == 'pivot':
+        runner.return_to_yaw_pivot()
+    else:
+        runner.wait_move(before, np.array([0., 0., 50.]), s.yaw, 7, settle=False)
+    assert len(reads) == 1
+    assert s.t == 0.  # no pre-poll sleep or extra stable-sample delay
+    assert not runner.motion_in_flight
+
+
+@pytest.mark.parametrize('failure', ['pending', 'wrong_id', 'old_feedback', 'old_completion',
+                                     'future_completion', 'moving', 'busy', 'position', 'yaw'])
+def test_completion_wait_does_not_accept_invalid_endpoint(failure):
+    s = Scene()
+    before = s.state()
+    valid = dict(before, feedback_time=2., camera_motion=dict(id=7, status='completed', feedback_time=2.))
+    invalid = copy.deepcopy(valid)
+    if failure == 'pending': invalid['camera_motion']['status'] = 'pending'
+    if failure == 'wrong_id': invalid['camera_motion']['id'] = 8
+    if failure == 'old_feedback': invalid['feedback_time'] = 1.
+    if failure == 'old_completion': invalid['camera_motion']['feedback_time'] = 1.
+    if failure == 'future_completion': invalid['camera_motion']['feedback_time'] = 3.
+    if failure == 'moving': invalid['controller_stopped'] = False
+    if failure == 'busy': invalid.update(capture_ready=False, motion_ready=False)
+    if failure == 'position': invalid['plane_xyz'] = [1., 0., 50.]
+    if failure == 'yaw': invalid['tcp_rpy'] = [0., 0., s.yaw+1.]
+    reads = []
+    s.state = lambda: reads.append(True) or (invalid if len(reads) <= 4 else valid)
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    runner.token, runner.tool = before['token'], before['tool_signature']
+    runner.wait_move(before, np.array([0., 0., 50.]), s.yaw, 7, settle=False)
+    assert len(reads) == 5
+    assert s.t == pytest.approx(.6)
 
 
 def test_cancel_while_inflight_stops_and_never_sends_next_command(monkeypatch):
@@ -587,6 +936,43 @@ def test_return_to_first_planar_xy_yaw_pivot_waits_for_stable_feedback():
     assert runner.motion_in_flight is False
 
 
+@pytest.mark.parametrize('handoff', ['busy', 'pending', 'wrong_id'])
+def test_cycle_waits_for_studio_pivot_completion_before_next_stage(handoff):
+    s = Scene()
+    s.tcp[:] = [3., 4., 50.]
+    original_state = s.state
+
+    def state():
+        result = original_state()
+        if s.commands and s.t < 1.5:
+            # The worker can report stopped, near-target feedback several
+            # times while its tighter endpoint check still owns the command.
+            result['camera_motion'] = dict(id=1, status='pending')
+            if handoff == 'busy':
+                result.update(capture_ready=False, motion_ready=False)
+            elif handoff == 'wrong_id':
+                result['camera_motion'] = dict(id=99, status='completed')
+        return result
+
+    s.state = state
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    runner.align_and_return_to_vision()
+    assert s.t >= 1.5
+    assert runner.state(motion=True)['capture_ready']
+    assert len(s.commands) == 1 and s.stops == 0
+
+
+def test_pivot_return_never_advances_if_worker_completion_is_missing():
+    s = Scene()
+    s.tcp[0] = 3.
+    original_state = s.state
+    s.state = lambda: dict(original_state(), camera_motion=dict(id=1, status='pending'))
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    with pytest.raises(ValueError, match='within 45 seconds'):
+        runner.return_to_yaw_pivot()
+    assert len(s.commands) == 1 and s.stops == 1
+
+
 def test_yaw_pivot_return_already_at_vision_pose_sends_no_command():
     s = Scene()
     runner = AlignmentRunner(s.context, s, lambda: None, clock=s.clock, pause=s.sleep)
@@ -603,6 +989,46 @@ def test_yaw_pivot_return_refuses_large_distance_before_move():
     with pytest.raises(ValueError, match='100 mm single-move limit'):
         runner.return_to_yaw_pivot()
     assert not s.commands
+
+
+def test_profile_limit_allows_long_return_and_is_sent_to_studio():
+    s = Scene()
+    s.tcp[0] = 250.
+    s.context['return_travel_limit_mm'] = 300.
+    original = s.state
+    def state():
+        result = original()
+        result['camera_motion_capabilities'].append('configurable_vision_return')
+        return result
+    s.state = state
+    move = s.move_to_plane
+    limits = []
+    def send(state, xyz, rpy, **kwargs):
+        limits.append(kwargs['return_travel_limit_mm'])
+        return move(state, xyz, rpy)
+    s.move_to_plane = send
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    assert runner.return_to_yaw_pivot()['distance_mm'] == 250.
+    assert limits == [300.] and s.stops == 0
+
+
+@pytest.mark.parametrize('limit', [0., 1001., float('nan'), float('inf')])
+def test_invalid_profile_return_limit_never_dispatches(limit):
+    s = Scene(); s.tcp[0] = 5.
+    s.context['return_travel_limit_mm'] = limit
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    with pytest.raises(ValueError, match='between 1 and 1000'):
+        runner.return_to_yaw_pivot()
+    assert not s.commands and s.stops == 0
+
+
+def test_long_return_requires_updated_studio_before_motion():
+    s = Scene(); s.tcp[0] = 250.
+    s.context['return_travel_limit_mm'] = 300.
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    with pytest.raises(ValueError, match='Restart FR3 Studio'):
+        runner.return_to_yaw_pivot()
+    assert not s.commands and s.stops == 0
 
 
 def test_worker_refusal_ends_wait_immediately_without_stop_or_retry(monkeypatch):

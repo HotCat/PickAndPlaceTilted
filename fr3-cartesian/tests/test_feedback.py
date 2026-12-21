@@ -110,6 +110,8 @@ def test_receive_timeout_keeps_socket_and_last_valid_state_without_reconnecting(
     assert robot.robot_state_pkg.frame==1
     assert list(robot.robot_state_pkg.joints)==[96.497,-70,100]
     assert time.monotonic()-robot._fr3_feedback_at<.1
+    assert robot._fr3_feedback_sample[0] is robot.robot_state_pkg
+    assert time.monotonic()-robot._fr3_feedback_sample[1]<.1
 
 
 def test_closed_socket_marks_feedback_lost_without_reconnection():

@@ -302,13 +302,27 @@ def test_plane_release_timeout_discards_owner_before_independent_stop(monkeypatc
     assert events == ['shutdown', 'stop', 'Plane jog stop timed out. Motion disabled; reconnect required.']
 
 
-def test_move_progress_keeps_command_pending_and_publishes_fresh_tcp():
+@pytest.mark.parametrize('method', ['move', 'move_blended_route', 'move_spline'])
+def test_move_progress_keeps_command_pending_and_publishes_fresh_tcp(method):
     app, client = bridge()
     events = []
     client.completed.connect(lambda method, state: events.append((method, state)))
-    assert client.call('move', {})
+    assert client.call(method, {})
     pending = client.pending
     client.process.output = (json.dumps(dict(event='move_state', result={'tcp': [1, 2, 3, 0, 0, 0]}))+'\n').encode()
     client.receive()
     assert client.pending == pending and client.busy
     assert events == [('move_state', {'tcp': [1, 2, 3, 0, 0, 0]})]
+
+
+def test_route_feedback_fault_is_delivered_while_rpc_is_pending():
+    app, client = bridge()
+    events = []
+    client.failed.connect(events.append)
+    client.call('move_blended_route', {})
+    pending = client.pending
+    client.process.output = (json.dumps(dict(event='route_feedback_error',
+        error=Message('Robot feedback stream is stale during blended transport').payload()))+'\n').encode()
+    client.receive()
+    assert len(events) == 1 and 'stale' in events[0].source
+    assert client.pending == pending  # GUI failure handler owns stop/shutdown.

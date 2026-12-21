@@ -350,6 +350,131 @@ def test_blended_route_uses_move_l_corner_radii_and_exact_stop_endpoint():
     assert [call[1]['joint_pos'][0] for call in points] == [2, 3, 4]
 
 
+def route_packet(tcp=None, **changes):
+    fields = dict(tool=1, user=0, main_code=0, sub_code=0, EmergencyStop=0,
+                  collisionState=0, safety_stop0_state=0, safety_stop1_state=0,
+                  rbtEnableState=1, robot_mode=1, robot_state=2, motion_done=0,
+                  program_state=2, tl_cur_pos=tcp or [300., 0., 200., 180., 0., 0.],
+                  jt_cur_pos=[1., 2., 3., 4., 5., 6.])
+    fields.update(changes)
+    return SimpleNamespace(**fields)
+
+
+@pytest.mark.parametrize('change', [{'user': 1}, {'tool': 2}, {'EmergencyStop': 1},
+    {'collisionState': 1}, {'main_code': 14}, {'rbtEnableState': 0}, {'robot_mode': 0}])
+def test_route_packet_rejects_controller_changes_without_rpc(change):
+    session, plane, state, calls = fake_plane_move()
+    state.update(tool_offset=session.tool)
+    session.robot.reconnect_flag = False
+    session.robot._fr3_feedback_sample = (route_packet(**change), time.monotonic())
+    with pytest.raises(OperatorError):
+        session.route_feedback(state)
+    assert not calls
+
+
+def test_route_packet_is_not_retimestamped_and_expires(monkeypatch):
+    session, plane, state, calls = fake_plane_move()
+    state.update(tool_offset=session.tool)
+    session.robot.reconnect_flag = False
+    session.robot._fr3_feedback_sample = (route_packet(), 100.)
+    monkeypatch.setattr('fr3_cartesian.worker.time.monotonic', lambda: 100.2)
+    feedback = session.route_feedback(state)
+    assert feedback['feedback_received_at'] == 100.
+    assert feedback['stopped'] is False and feedback['program_stopped'] is False
+    monkeypatch.setattr('fr3_cartesian.worker.time.monotonic', lambda: 101.)
+    with pytest.raises(OperatorError, match='stale'):
+        session.route_feedback(state)
+    assert not calls
+
+
+def test_blocking_blended_move_continues_publishing_real_feedback():
+    import threading
+    session, plane, state, calls = fake_plane_move()
+    state.update(tool_offset=session.tool)
+    session.robot.reconnect_flag = False
+    session.robot._fr3_feedback_sample = (route_packet(), time.monotonic())
+    events = []
+    arrived = threading.Event()
+    def sink(event):
+        events.append(event)
+        if event.get('result', {}).get('tcp', [0])[0] == 340.:
+            arrived.set()
+    session.event_sink = sink
+    original = session.robot.MoveL
+    def blocking(pose, **kwargs):
+        if kwargs['blendR'] == -1:
+            # Keep MoveL blocked longer than Studio's 0.8 s freshness window,
+            # while independently advancing the simulated state socket.
+            deadline = time.monotonic()+1.05
+            while time.monotonic() < deadline:
+                session.robot._fr3_feedback_sample = (route_packet([340., 0., 200., 180., 0., 0.]), time.monotonic())
+                time.sleep(.03)
+            assert arrived.wait(.6), 'No feedback while final MoveL was blocked'
+        return original(pose, **kwargs)
+    session.robot.MoveL = blocking
+    session.move_blended_route(asdict(plane), [[350., 0., 200., 180., 0., 0.]], [[-500, 500]]*3, 3)
+    assert len(events) >= 10 and all(e['event'] == 'move_state' for e in events)
+    assert not any(t.name == 'route-feedback' for t in threading.enumerate())
+
+
+def test_route_monitor_reports_frozen_stream_even_while_command_is_blocked():
+    import threading
+    session, plane, state, calls = fake_plane_move()
+    state.update(tool_offset=session.tool)
+    session.robot.reconnect_flag = False
+    session.robot._fr3_feedback_sample = (route_packet(), time.monotonic())
+    events, failed = [], threading.Event()
+    def sink(event):
+        events.append(event)
+        if event['event'] == 'route_feedback_error':
+            failed.set()
+    session.event_sink = sink
+    with pytest.raises(OperatorError, match='stale'):
+        with session.route_feedback_monitor(state):
+            assert failed.wait(1.5)
+    assert [event['event'] for event in events] == ['move_state', 'route_feedback_error']
+    assert not calls
+
+
+def test_feedback_fault_during_rpc_prevents_next_route_command():
+    import threading
+    session, plane, state, calls = fake_plane_move()
+    state.update(tool_offset=session.tool)
+    session.robot.reconnect_flag = False
+    session.robot._fr3_feedback_sample = (route_packet(), time.monotonic())
+    failed = threading.Event()
+    session.event_sink = lambda event: failed.set() if event['event'] == 'route_feedback_error' else None
+    original = session.robot.MoveL
+    def faulting(pose, **kwargs):
+        session.robot._fr3_feedback_sample = (route_packet(EmergencyStop=1), time.monotonic())
+        assert failed.wait(.6)
+        return original(pose, **kwargs)
+    session.robot.MoveL = faulting
+    with pytest.raises(OperatorError, match='safety'):
+        session.move_blended_route(asdict(plane), [[330., 0., 200., 180., 0., 0.],
+                [350., 0., 200., 180., 0., 0.]], [[-500, 500]]*3, 3)
+    assert len([c for c in calls if isinstance(c[0], list)]) == 1
+    assert not any(t.name == 'route-feedback' for t in threading.enumerate())
+
+
+@pytest.mark.parametrize('limit', [100., 250., 400., 0., 1001., float('nan')])
+def test_blended_transport_enforces_profile_segment_limit_before_any_ik(limit):
+    session, plane, state, calls = fake_plane_move()
+    poses = [[550., 0., 200., 180., 0., 0.], [800., 0., 200., 180., 0., 0.]]
+    if limit in (250., 400.):
+        result = session.move_blended_route(asdict(plane), poses, [[-1000, 1000]]*3, 3,
+                                             segment_limit_mm=limit)
+        assert result['tcp'] == poses[-1]
+        moves = [call for call in calls if isinstance(call[0], list)]
+        assert len(moves) == 2
+        assert moves[0][1]['blendR'] > 0 and moves[1][1]['blendR'] == -1.
+    else:
+        with pytest.raises((ValueError, MoveRejected)):
+            session.move_blended_route(asdict(plane), poses, [[-1000, 1000]]*3, 3,
+                                      segment_limit_mm=limit)
+        assert not calls
+
+
 def test_blended_route_reports_move_l_controller_error():
     session, plane, state, calls = fake_plane_move()
     session.robot.MoveL = lambda pose, **kwargs: 14
@@ -641,6 +766,23 @@ def test_reviewed_yaw_pivot_pose_allows_bounded_position_and_orientation_change(
     assert len(calls) == 1
     np.testing.assert_allclose(result['tcp'][:3], plane.to_base(target))
     assert result['tcp'][3:] == orientation
+
+
+@pytest.mark.parametrize('limit,angle,ok', [(300., 15., True), (200., 0., False),
+                                          (300., 21., False), (float('nan'), 0., False),
+                                          (1001., 0., False)])
+def test_profiled_return_limit_enforced_again_in_worker(limit, angle, ok):
+    session, plane, state, calls = fake_plane_move(0)
+    target = plane.from_base([550., 0., 200.])
+    args = (asdict(plane), target, [180., 0., angle], [[-1000, 1000]]*3, 3)
+    if ok:
+        result = session.move(*args, reviewed_pose=True, return_travel_limit_mm=limit)
+        np.testing.assert_allclose(result['tcp'][:3], [550., 0., 200.], atol=1e-9)
+        assert len(calls) == 1
+    else:
+        with pytest.raises(MoveRejected):
+            session.move(*args, reviewed_pose=True, return_travel_limit_mm=limit)
+        assert not calls
 
 
 @pytest.mark.parametrize('distance,angle', [(101., 0.), (5., 20.1)])

@@ -18,6 +18,13 @@ from pathlib import Path
 import numpy as np
 
 from .planar_affine import CameraIntrinsics, plane_yaw_from_pose
+from .robot_link_client import MotionNotAccepted
+
+
+# Servo tracking during travel is distinct from stationary endpoint accuracy.
+# A measured ascent had 0.1094 mm transient XY deviation; keep a bounded path
+# envelope without treating that intermediate sample as a failed endpoint.
+RELATIVE_Z_TRACKING_XY_MM = .25
 
 
 def rotation(degrees):
@@ -177,6 +184,7 @@ def load_context(store, name, camera_identity, camera_parameters):
     return dict(name=name, planar=planar, board=board, reference=reference, recipe=recipe,
                 intrinsics=intrinsics, fingerprint=fingerprint, template=data.get('backtracking'),
                 pickup_offset=data.get('pickup_offset'),
+                return_travel_limit_mm=data.get('return_travel_limit_mm', 100.),
                 secondary_vision=data.get('secondary_vision'))
 
 
@@ -262,6 +270,28 @@ def validate_secondary_baseline(baseline, context):
     return baseline
 
 
+def validate_placement_checkpoint(checkpoint, context):
+    from .production_profiles import ProductionProfileStore
+    checkpoint = ProductionProfileStore.validate_placement_checkpoint(checkpoint)
+    if (checkpoint['fingerprint'] != context.get('fingerprint') or
+            checkpoint['plane_signature'] != context['planar'].get('plane_signature') or
+            checkpoint['tool_signature'] != (context.get('template') or {}).get('tool_signature')):
+        raise ValueError('Placement checkpoint calibration, plane or TCP changed; record the checkpoint again')
+    return checkpoint
+
+
+def build_placement_checkpoint(context, state):
+    """Capture only fresh stationary feedback; this teaching action sends no motion."""
+    xyz, _yaw = validate_state(state, context['planar'], capture_height=False,
+                              tool=context['template']['tool_signature'])
+    if not state.get('controller_stopped'):
+        raise ValueError('Stop the robot before recording the placement checkpoint')
+    checkpoint = dict(tcp_base=finite(state['tcp'], (6,)).tolist(), plane_xyz=xyz.tolist(),
+                      fingerprint=context['fingerprint'], plane_signature=state['plane_signature'],
+                      tool_signature=state['tool_signature'])
+    return validate_placement_checkpoint(checkpoint, context)
+
+
 def build_pickup_offset(template, state, fingerprint, planar):
     """Save target minus immutable vision capture, never the last button click.
 
@@ -295,8 +325,33 @@ def validate_state(state, planar, *, capture_height=True, motion=False, token=No
         raise ValueError('Select the same workpiece plane used for planar calibration')
     if tool is not None and state.get('tool_signature') != tool:
         raise ValueError('The verified TCP changed; reteach the backtracking template')
-    if not state.get('capture_ready') or (motion and not state.get('motion_ready')):
-        raise ValueError('FR3 Studio must be stopped and ready; enable Cartesian motion and camera-window permission for alignment')
+    if not state.get('capture_ready'):
+        if state.get('capture_blockers'):
+            raise ValueError('FR3 Studio is not stopped/ready: ' + '; '.join(state['capture_blockers']))
+        blockers = []
+        if not state.get('real_robot'):
+            blockers.append('connect the real robot')
+        if not state.get('fresh') or not state.get('safe'):
+            blockers.append('wait for fresh safe controller feedback')
+        if not state.get('controller_stopped'):
+            blockers.append('stop the controller program and wait until motion stops')
+        if not state.get('tool_verified', bool(state.get('tool_signature'))):
+            blockers.append('verify the calibrated TCP')
+        if not state.get('plane_signature'):
+            blockers.append('select a verified base workpiece plane')
+        raise ValueError('FR3 Studio is not stopped/ready: ' +
+                         ('; '.join(blockers) if blockers else 'check connection, TCP, plane and controller state'))
+    if motion and not state.get('motion_ready'):
+        blockers = []
+        if not state.get('cartesian_enabled'):
+            blockers.append('enable Cartesian motion')
+        if not state.get('axes_verified'):
+            blockers.append('verify the selected plane axes')
+        if not state.get('camera_focus_authorized'):
+            blockers.append('allow reviewed camera motion while FR3 Studio is unfocused')
+        raise ValueError('FR3 Studio is connected and stopped, but camera motion is not authorized: ' +
+                         ('; '.join(blockers) if blockers else
+                          'check Cartesian enable, plane verification and camera-window permission'))
     if not state.get('tool_signature') or state.get('feedback_time') is None:
         raise ValueError('Restart the updated FR3 Studio to publish TCP identity and feedback timestamps')
     xyz, yaw = robot_pose(state)
@@ -308,8 +363,10 @@ def validate_state(state, planar, *, capture_height=True, motion=False, token=No
 class AlignmentRunner:
     """Synchronous engine run on a worker; injectable camera/link for simulation tests."""
     def __init__(self, context, link, capture, report=lambda _: None, cancel=None,
-                 xy_tolerance=.2, yaw_tolerance=.3, clock=time.monotonic, pause=time.sleep):
+                 xy_tolerance=.2, yaw_tolerance=.3, clock=time.monotonic, pause=time.sleep,
+                 stage_report=lambda _: None):
         self.context, self.link, self.capture, self.report = context, link, capture, report
+        self.stage_report = stage_report
         self.planar = context['planar']
         self.cancel = cancel or threading.Event()
         self.xy_tolerance, self.yaw_tolerance = float(xy_tolerance), float(yaw_tolerance)
@@ -322,6 +379,30 @@ class AlignmentRunner:
     def check_cancel(self):
         if self.cancel.is_set():
             raise ValueError('Backtracking cancelled')
+
+    @staticmethod
+    def completed_feedback(before, current, motion_id):
+        """Match the worker completion to a newer, stationary endpoint sample.
+
+        Studio publishes completion and its feedback together. Further idle
+        polling is not proof of anything the worker has not already checked.
+        Older bridges omit the completion timestamp; their matching outcome
+        still requires a live feedback timestamp newer than the pre-move one.
+        Pose, session, calibration and safety checks stay with each caller.
+        """
+        outcome = current.get('camera_motion') or {}
+        if (motion_id is None or outcome.get('id') != motion_id or
+                outcome.get('status') != 'completed' or
+                not current.get('fresh') or not current.get('controller_stopped') or
+                not current.get('capture_ready') or not current.get('motion_ready')):
+            return False
+        try:
+            start = float(before['feedback_time'])
+            live = float(current['feedback_time'])
+            completion = float(outcome.get('feedback_time', live))
+        except (KeyError, TypeError, ValueError):
+            return False
+        return all(map(math.isfinite, (start, live, completion))) and start < completion <= live
 
     def state(self, motion=False, *, capture_height=True):
         self.check_cancel()
@@ -465,12 +546,177 @@ class AlignmentRunner:
                         center_error_mm=virtual['center_error_mm'],
                         yaw_error_deg=virtual['angle_error_deg'], post_checked=False)
         except Exception as exc:
+            if isinstance(exc, MotionNotAccepted):
+                self.motion_in_flight = False
             if self.motion_in_flight:
                 try:
                     self.link.stop()
                 except Exception as stop_error:
                     raise RuntimeError(f'{exc}; STOP request failed: {stop_error}. Use the physical stop.') from stop_error
             raise
+
+    def align_and_return_to_vision(self):
+        """Align TCP +Z to the taught plane pose, then return to vision pivot."""
+        target_xyz, target_rpy = yaw_pivot_pose(self.planar)
+        state = self.state(motion=True, capture_height=False)
+        self.token, self.tool = state['token'], state['tool_signature']
+        xyz, yaw = validate_state(state, self.planar, capture_height=False,
+                                  motion=True, tool=self.tool)
+        if orientation_error(state['tcp_rpy'], target_rpy) > .15:
+            if 'camera_orientation_alignment' not in (state.get('camera_motion_capabilities') or []):
+                raise ValueError('Restart FR3/Cartesian Studio to load camera orientation-alignment support')
+            response = self.link.align_orientation(state, target_rpy.tolist())
+            target_yaw = plane_yaw_from_pose(target_rpy, state['plane']['basis'])
+            self.motion_in_flight = True
+            try:
+                self.wait_move(state, xyz, target_yaw, response.get('motion_id'),
+                               settle=False, expected_z_mm=float(xyz[2]))
+                aligned = self.state(motion=True, capture_height=False)
+                if orientation_error(aligned['tcp_rpy'], target_rpy) > .2:
+                    raise ValueError('TCP orientation did not reach the taught plane-normal orientation')
+            except Exception:
+                if self.motion_in_flight:
+                    self.link.stop()
+                raise
+        return self.return_to_yaw_pivot()
+
+    def move_relative_z(self, delta_z_mm):
+        """Move along workpiece Z using bounded relative moves, never an absolute target."""
+        delta = float(delta_z_mm)
+        if not math.isfinite(delta) or abs(delta) < .05 or abs(delta) > 100.:
+            raise ValueError('Pickup descent must be a nonzero relative workpiece-Z move of at most 100 mm')
+        state = self.state(motion=True, capture_height=False)
+        self.token, self.tool = state['token'], state['tool_signature']
+        xyz, yaw = robot_pose(state)
+        remaining = delta
+        commands = 0
+        try:
+            while abs(remaining) > 1e-6:
+                self.check_cancel()
+                live = self.state(motion=True, capture_height=False)
+                cap = min(10., float(live['linear_travel_limit_mm']))
+                if cap < .05:
+                    raise ValueError('FR3 Studio linear travel limit is too small for the relative Z move')
+                dz = math.copysign(min(abs(remaining), cap), remaining)
+                before_xyz, before_yaw = robot_pose(live)
+                target_xyz = before_xyz + np.array([0., 0., dz])
+                self.motion_in_flight = True
+                response = self.link.move_relative(
+                    live, 0., 0., dz, expected_z_mm=float(before_xyz[2]),
+                    require_capture_pose=True, coordinate_frame='workpiece')
+                self.wait_move(live, target_xyz, before_yaw, response.get('motion_id'),
+                               settle=False, expected_z_mm=float(target_xyz[2]), relative_z=True)
+                remaining -= dz
+                commands += 1
+            return dict(delta_z_mm=delta, commands=commands,
+                        target_xyz=robot_pose(self.link.state())[0].tolist())
+        except Exception as exc:
+            if isinstance(exc, MotionNotAccepted):
+                self.motion_in_flight = False
+            if self.motion_in_flight:
+                try:
+                    self.link.stop()
+                except Exception as stop_error:
+                    raise RuntimeError(f'{exc}; STOP request failed: {stop_error}. Use the physical stop.') from exc
+            raise
+
+    def transport_to_fixture(self, baseline, route_poses_base, speed_percent, *, segment_limit_mm=100.,
+                             placement_checkpoint=None):
+        """Run the saved controller-blended route, then apply one fixture correction."""
+        self.stage_report('Blended transport: validating route and fixture approach')
+        validate_secondary_baseline(baseline, self.context)
+        checkpoint = validate_placement_checkpoint(placement_checkpoint, self.context)
+        from .production_profiles import ProductionProfileStore
+        segment_limit_mm = ProductionProfileStore.validate_transport_segment_limit(segment_limit_mm)
+        state = self.state(motion=True, capture_height=False)
+        self.token, self.tool = state['token'], baseline['tool_signature']
+        xyz, _yaw = validate_state(state, self.planar, capture_height=False,
+                                   motion=True, tool=self.tool)
+        if abs(xyz[2]-self.context['template']['capture_z_mm']) > .5:
+            raise ValueError('Ascend to the original vision snapshot Z before transport')
+        if 'blended_transport_route' not in (state.get('camera_motion_capabilities') or []):
+            raise ValueError('Restart FR3/Cartesian Studio to load blended transport-route support')
+        if segment_limit_mm != 100. and 'configurable_transport_limit' not in (state.get('camera_motion_capabilities') or []):
+            raise ValueError('Restart FR3 Studio to load configurable transport segment travel limits')
+        # The route terminates at the operator-taught approach pose, including
+        # Z and orientation. Never silently substitute the image baseline pose
+        # or rewrite the taught Z to pickup vision height.
+        destination_pose = finite(checkpoint['tcp_base'], (6,))
+        destination_base, destination_rpy = destination_pose[:3], destination_pose[3:]
+        poses = [finite(pose, (6,)).tolist() for pose in route_poses_base]
+        poses.append(destination_pose.tolist())
+        previous = finite(state['tcp'], (6,))
+        for index, pose in enumerate(poses, 1):
+            distance = float(np.linalg.norm(np.asarray(pose[:3])-previous[:3]))
+            if distance > segment_limit_mm:
+                raise ValueError(f'Transport segment {index} is {distance:.1f} mm, over the {segment_limit_mm:g} mm limit; '
+                                 'adjust Transport segment travel limit in the cycle page or add a waypoint')
+            previous = np.asarray(pose)
+        speed = float(speed_percent)
+        if not math.isfinite(speed) or not 0. < speed <= 100.:
+            raise ValueError('Transport TCP speed must be in (0, 100]%')
+        already_at_destination = (not route_poses_base and
+            np.linalg.norm(finite(state['tcp'], (6,))[:3]-destination_base) < .05 and
+            orientation_error(state['tcp_rpy'], destination_rpy) <= .15)
+        try:
+            self.stage_report('Blended transport: already at fixture approach' if already_at_destination
+                              else 'Blended transport: moving to fixture approach')
+            if not already_at_destination:
+                self.motion_in_flight = True
+                options = {} if segment_limit_mm == 100. else {'segment_limit_mm': segment_limit_mm}
+                response = self.link.move_blended_route(state, poses, speed, blend_radius_mm=10., **options)
+            else:
+                response = {'motion_id': None}
+            deadline = self.clock()+240.
+            motion_id = response.get('motion_id')
+            if already_at_destination:
+                self.motion_in_flight = False
+            else:
+                while self.clock() < deadline:
+                    self.check_cancel()
+                    live = self.link.state()
+                    self.check_cancel()
+                    if (live.get('token') != self.token or not live.get('fresh') or
+                            not live.get('safe') or not live.get('real_robot') or
+                            live.get('plane_signature') != self.planar['plane_signature'] or
+                            live.get('tool_signature') != self.tool):
+                        reasons = [reason for failed, reason in (
+                            (live.get('token') != self.token, 'Studio session changed'),
+                            (not live.get('fresh'), 'robot feedback is stale'),
+                            (not live.get('safe'), 'controller safety/fault state is not ready'),
+                            (not live.get('real_robot'), 'robot disconnected'),
+                            (live.get('plane_signature') != self.planar['plane_signature'], 'workpiece plane changed'),
+                            (live.get('tool_signature') != self.tool, 'verified TCP changed'),
+                        ) if failed]
+                        raise ValueError('Blended transport stopped: ' + '; '.join(reasons))
+                    outcome = live.get('camera_motion') or {}
+                    if outcome.get('id') == motion_id and outcome.get('status') == 'rejected':
+                        self.motion_in_flight = False
+                        raise ValueError('FR3 Studio rejected the blended transport: '+outcome.get('error', 'move rejected'))
+                    if self.completed_feedback(state, live, motion_id):
+                        final = np.asarray(live['tcp'], dtype=float)
+                        if (np.linalg.norm(final[:3]-destination_base) > .2 or
+                                orientation_error(final[3:], destination_rpy) > .3):
+                            raise ValueError('Blended transport did not finish at the reviewed fixture approach pose')
+                        self.motion_in_flight = False
+                        break
+                    self.pause(.15)
+                else:
+                    raise ValueError('Blended transport did not report completion within 240 seconds')
+        except Exception as exc:
+            if isinstance(exc, MotionNotAccepted):
+                self.motion_in_flight = False
+            if self.motion_in_flight:
+                try:
+                    self.link.stop()
+                except Exception as stop_error:
+                    raise RuntimeError(f'{exc}; STOP request failed: {stop_error}. Use the physical stop.') from exc
+            raise
+        self.stage_report('Blended transport: completed; stationary fixture endpoint verified')
+        self.stage_report('Secondary fixture correction: capturing, measuring and correcting')
+        result = self.correct_secondary_fixture(baseline)
+        self.stage_report('Secondary fixture correction: completed')
+        return result
 
     def record_vision_reference(self):
         state = self.state()
@@ -561,6 +807,8 @@ class AlignmentRunner:
                         target_yaw_deg=float(target_yaw), steps=1, capture_z_mm=capture_z,
                         held_z_mm=held_z, applied_xy_mm=delta.tolist())
         except Exception as exc:
+            if isinstance(exc, MotionNotAccepted):
+                self.motion_in_flight = False
             if self.motion_in_flight:
                 try:
                     self.link.stop()
@@ -634,6 +882,8 @@ class AlignmentRunner:
             self.wait_move(captured, target_xyz, target_yaw, response.get('motion_id'), settle=False)
             return dict(summary, steps=1)
         except Exception as exc:
+            if isinstance(exc, MotionNotAccepted):
+                self.motion_in_flight = False
             if self.motion_in_flight:
                 try:
                     self.link.stop()
@@ -642,14 +892,15 @@ class AlignmentRunner:
             raise
 
     def wait_move(self, before, target_xyz, target_yaw, motion_id=None, *, settle=True,
-                  expected_z_mm=None):
+                  expected_z_mm=None, relative_z=False):
         deadline, stable, previous_feedback = self.clock()+45., 0, before['feedback_time']
         if expected_z_mm is None:
             expected_z_mm = self.planar['calibration']['calibration_z_mm']
+        start_xyz, start_yaw = robot_pose(before)
         while self.clock() < deadline:
             self.check_cancel()
-            self.pause(.15)
             state = self.link.state()
+            self.check_cancel()
             # Only a matching command in the same Studio session can prove
             # that no motion was sent. Stale outcomes must never suppress stop.
             outcome = state.get('camera_motion') or {}
@@ -662,18 +913,49 @@ class AlignmentRunner:
                     state.get('tool_signature') != self.tool):
                 raise ValueError('Robot feedback/session/calibration changed during correction')
             xyz, yaw = robot_pose(state)
-            if abs(xyz[2]-expected_z_mm) > .5:
+            if relative_z:
+                # Descent/ascent intentionally changes Z. Intermediate feedback
+                # must stay on the commanded vertical segment, not already be
+                # at its endpoint. XY/yaw and final arrival remain constrained.
+                low, high = sorted((float(start_xyz[2]), float(target_xyz[2])))
+                if not low-.5 <= xyz[2] <= high+.5:
+                    raise ValueError('Workpiece Z left the commanded descent/ascent segment')
+                delta_xy = xyz[:2]-start_xyz[:2]
+                xy_error = float(np.linalg.norm(delta_xy))
+                yaw_delta = wrapped(yaw-start_yaw)
+                if xy_error > RELATIVE_Z_TRACKING_XY_MM or abs(yaw_delta) > .15:
+                    raise ValueError(
+                        f'Workpiece XY/yaw changed during relative Z motion: '
+                        f'ΔX={delta_xy[0]:+.4f} mm, ΔY={delta_xy[1]:+.4f} mm, '
+                        f'XY drift={xy_error:.4f} mm (tracking limit {RELATIVE_Z_TRACKING_XY_MM:.4f} mm), '
+                        f'Δyaw={yaw_delta:+.4f}° (limit ±0.1500°); '
+                        f'Z start={start_xyz[2]:.4f}, measured={xyz[2]:.4f}, target={target_xyz[2]:.4f} mm; '
+                        f'motion id={motion_id}, status={outcome.get("status", "unknown")}, '
+                        f'stopped={state.get("controller_stopped")}')
+            elif abs(xyz[2]-expected_z_mm) > .5:
                 raise ValueError(f'Workpiece Z changed during correction (expected {expected_z_mm:.3f} mm)')
-            arrived = (state.get('motion_ready') and np.linalg.norm(xyz-target_xyz) <= .1 and
-                       abs(wrapped(yaw-target_yaw)) <= .15)
+            command_completed = self.completed_feedback(before, state, motion_id)
+            # Completion plus fresh stationary feedback is authoritative. A
+            # looser in-flight envelope never permits an inaccurate endpoint,
+            # nor should an already completed bad endpoint wait out 45 seconds.
+            position_error = float(np.linalg.norm(xyz-target_xyz))
+            endpoint_yaw_error = abs(wrapped(yaw-target_yaw))
+            if relative_z and command_completed and (position_error > .1 or endpoint_yaw_error > .15):
+                raise ValueError(
+                    f'Relative Z endpoint outside tolerance: position error={position_error:.4f} mm '
+                    f'(limit 0.1000 mm), yaw error={endpoint_yaw_error:.4f}° (limit 0.1500°); '
+                    f'motion id={motion_id}')
+            arrived = ((command_completed or motion_id is None) and state.get('capture_ready') and state.get('motion_ready') and
+                       state.get('controller_stopped') and position_error <= .1 and endpoint_yaw_error <= .15)
             if state['feedback_time'] != previous_feedback:
                 stable = stable+1 if arrived else 0
                 previous_feedback = state['feedback_time']
-            if stable >= 3:
+            if arrived and (command_completed or (motion_id is None and stable >= 3)):
                 self.motion_in_flight = False
                 if settle:
                     self.pause(.3)  # rolling shutter: expose only after settled feedback
                 return
+            self.pause(.15)
         raise ValueError('Correction did not reach its target within 45 seconds')
 
     def align(self):
@@ -742,6 +1024,8 @@ class AlignmentRunner:
                                                    z_tolerance_mm=.5, yaw_delta_deg=move_yaw, require_capture_pose=True)
                 self.wait_move(state, target_xyz, target_yaw, response.get('motion_id'))
         except Exception as exc:
+            if isinstance(exc, MotionNotAccepted):
+                self.motion_in_flight = False
             if self.motion_in_flight:
                 try:
                     self.link.stop()
@@ -759,8 +1043,15 @@ class AlignmentRunner:
         self.token, self.tool = state.get('token'), state.get('tool_signature')
         validate_state(state, self.planar, capture_height=False, motion=True, tool=self.tool)
         before_xyz = finite(state['plane_xyz'], (3,))
-        if np.linalg.norm(before_xyz-target_xyz) > 100.:
-            raise ValueError('First planar XY capture is over the 100 mm single-move limit; jog closer before returning')
+        from .production_profiles import ProductionProfileStore
+        limit = ProductionProfileStore.validate_return_travel_limit(
+            self.context.get('return_travel_limit_mm', 100.))
+        distance = float(np.linalg.norm(before_xyz-target_xyz))
+        if distance > limit:
+            raise ValueError(f'First planar XY capture is {distance:.1f} mm away, over the {limit:g} mm single-move limit; '
+                             'adjust Return-to-vision travel limit in PCB backtracking or jog closer')
+        if limit != 100. and 'configurable_vision_return' not in capabilities:
+            raise ValueError('Restart FR3 Studio to load configurable return-to-vision travel limits')
         target_yaw = plane_yaw_from_pose(target_rpy, state['plane']['basis'])
         target_base_xyz = np.asarray(state['plane']['origin']) + np.asarray(state['plane']['basis']) @ target_xyz
         # Setup often starts at this exact capture pose. Do not send a zero
@@ -775,11 +1066,12 @@ class AlignmentRunner:
         try:
             self.check_cancel()
             self.motion_in_flight = True
-            response = self.link.move_to_plane(state, target_xyz.tolist(), target_rpy.tolist())
+            options = {} if limit == 100. else {'return_travel_limit_mm': limit}
+            response = self.link.move_to_plane(state, target_xyz.tolist(), target_rpy.tolist(), **options)
             while self.clock() < deadline:
                 self.check_cancel()
-                self.pause(.15)
                 current = self.link.state()
+                self.check_cancel()
                 outcome = current.get('camera_motion') or {}
                 motion_id = response.get('motion_id')
                 if (current.get('token') == self.token and motion_id is not None
@@ -798,17 +1090,24 @@ class AlignmentRunner:
                     raise ValueError('Robot feedback/session/calibration changed during yaw-pivot return')
                 xyz = finite(current['plane_xyz'], (3,))
                 tcp = finite(current['tcp'], (6,))
-                arrived = (np.linalg.norm(xyz-target_xyz) <= .1 and
+                # Near-target feedback is published while the worker still
+                # owns MoveL (its endpoint tolerance is tighter than ours).
+                # Do not hand off to capture/3+5 until that exact command has
+                # completed AND Studio permits the next camera operation.
+                command_completed = self.completed_feedback(state, current, motion_id)
+                arrived = ((command_completed or motion_id is None) and current.get('capture_ready') and current.get('motion_ready') and
+                           np.linalg.norm(xyz-target_xyz) <= .1 and
                            np.linalg.norm(tcp[:3]-target_base_xyz) <= .1 and
                            orientation_error(tcp[3:], target_rpy) <= .15 and
                            abs(wrapped(robot_pose(current)[1]-target_yaw)) <= .15)
                 if current['feedback_time'] != previous_feedback:
                     stable = stable+1 if current.get('controller_stopped') and arrived else 0
                     previous_feedback = current['feedback_time']
-                if stable >= 3:
+                if arrived and current.get('controller_stopped') and (command_completed or (motion_id is None and stable >= 3)):
                     self.motion_in_flight = False
                     return dict(pivot_xyz=target_xyz.tolist(), tcp_base=[*target_base_xyz, *target_rpy],
                                 distance_mm=float(np.linalg.norm(before_xyz-target_xyz)))
+                self.pause(.15)
             raise ValueError('Yaw-pivot return did not reach its target within 45 seconds')
         except Exception:
             if self.motion_in_flight:

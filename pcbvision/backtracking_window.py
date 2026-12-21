@@ -133,9 +133,19 @@ class BacktrackingWindow(QDialog):
                                  'Keep vision Z. Robot arrival is checked; final visual alignment is not measured.')
         self.secondary_teach = QPushButton('Record destination fixture baseline… / 记录目的地夹具基准…')
         self.secondary_correct = QPushButton('Secondary fixture correction (carrying PCB)… / 二次夹具视觉校正（夹持 PCB）…')
+        self.cycle_button = QPushButton('Supervised pick/place cycle… / 受监督取放循环…')
+        self.cycle_button.clicked.connect(self.open_pick_place_cycle)
+        self.cycle_dialog = None
         self.return_yaw_pivot = QPushButton('4 Return to initial vision position… / 返回初始拍照位置…')
         self.return_yaw_pivot.setToolTip('First planar XY capture / 平面标定的首个 XY 位姿')
         self.return_yaw_pivot.clicked.connect(lambda: self.start('return'))
+        self.return_limit = QDoubleSpinBox()
+        self.return_limit.setRange(1., 1000.)
+        self.return_limit.setDecimals(1)
+        self.return_limit.setValue(100.)
+        self.return_limit.setPrefix('Return-to-vision travel limit / 返回拍照位置行程上限: ')
+        self.return_limit.setSuffix(' mm · profile')
+        self.return_limit.setToolTip('Saved automatically in this production profile. Applies to button 4 and the cycle return only. Review clearance along the entire straight path; plane bounds and the 20° orientation limit still apply.')
         self.offset_summary = QLabel('No nozzle target taught for this template. / 当前模板尚未示教吸嘴目标。')
         self.offset_summary.setWordWrap(True)
         self.template_overlay = QCheckBox('Show template contour and center (cyan) / 显示模板轮廓与中心（青色）')
@@ -152,6 +162,7 @@ class BacktrackingWindow(QDialog):
         self.status.setWordWrap(True)
         try:
             profile = camera._production_store().load(camera._active_production_profile)
+            self.return_limit.setValue(float(profile.get('return_travel_limit_mm', 100.)))
             template = profile.get('backtracking')
             if template:
                 self.saved_template = template
@@ -178,10 +189,12 @@ class BacktrackingWindow(QDialog):
         self.secondary_teach.clicked.connect(lambda: self.start('secondary_teach'))
         self.secondary_correct.clicked.connect(lambda: self.start('secondary_correct'))
         self.cancel.clicked.connect(self.cancel_job)
-        for widget in (self.return_yaw_pivot, self.record, self.teach, self.target_record,
+        self.return_limit.valueChanged.connect(self.save_return_limit)
+        for widget in (self.return_limit, self.return_yaw_pivot, self.record, self.teach, self.target_record,
                        self.offset_summary, self.template_overlay, legend, self.xy_tolerance,
                        self.yaw_tolerance, self.align, self.apply_offset, self.combined,
-                       self.secondary_teach, self.secondary_correct, self.cancel, self.status):
+                       self.secondary_teach, self.secondary_correct, self.cycle_button,
+                       self.cancel, self.status):
             layout.addWidget(widget)
         self.teach.setEnabled(False)
         self.update_target_controls()
@@ -213,7 +226,15 @@ class BacktrackingWindow(QDialog):
                            'QPushButton {background:#34485b;color:#edf1f7;padding:8px} '
                            'QPushButton:disabled {color:#82909d;background:#263441}')
 
+    def save_return_limit(self, value):
+        try:
+            self.camera._production_store().save_return_travel_limit(
+                self.camera._active_production_profile, value)
+        except Exception as exc:
+            self.status.setText(f'Return travel limit was not saved: {exc}')
+
     def update_target_controls(self):
+        self.return_limit.setEnabled(self.job is None)
         try:
             template_identity(self.saved_template)
             ready = True
@@ -224,6 +245,7 @@ class BacktrackingWindow(QDialog):
         self.combined.setEnabled(self.saved_pickup_offset is not None and self.job is None)
         self.secondary_teach.setEnabled(bool(self.saved_template) and self.job is None)
         self.secondary_correct.setEnabled(self.saved_secondary is not None and self.job is None)
+        self.cycle_button.setEnabled(self.job is None and bool(self.saved_template))
         if self.saved_secondary:
             self.secondary_teach.setToolTip('Replace the stored fixture baseline using the current live frame and TCP pose.')
             self.secondary_correct.setToolTip('Capture a partial-board frame and correct destination workpiece X/Y/yaw once.')
@@ -265,6 +287,20 @@ class BacktrackingWindow(QDialog):
         if self.preview:
             self.preview.show_template = checked
         self.refresh_preview()
+
+    def open_pick_place_cycle(self):
+        if self.cycle_dialog is None:
+            from .pick_place_cycle_window import PickPlaceCycleWindow
+            self.cycle_dialog = PickPlaceCycleWindow(self.camera)
+            self.cycle_dialog.finished.connect(self._pick_place_cycle_closed)
+        self.cycle_dialog.show()
+        self.cycle_dialog.raise_()
+        self.cycle_dialog.activateWindow()
+
+    def _pick_place_cycle_closed(self, *_args):
+        if self.cycle_dialog is not None:
+            self.cycle_dialog.deleteLater()
+            self.cycle_dialog = None
 
     def refresh_preview(self):
         if self._last_preview_frame is not None:
@@ -377,7 +413,7 @@ class BacktrackingWindow(QDialog):
                 prompt = ('Return to the first XY capture in the shared planar calibration, where its three yaw captures were taken?\n'
                           f'Workpiece XYZ: {pivot_xyz[0]:.2f}, {pivot_xyz[1]:.2f}, {pivot_xyz[2]:.2f} mm; '
                           f'base TCP RPY: {pivot_rpy[0]:.2f}, {pivot_rpy[1]:.2f}, {pivot_rpy[2]:.2f} degrees.\n'
-                          'This is a real robot move. Check nozzle, board and path clearance. One MoveL is limited to 100 mm and 20°; '
+                          f"This is a real robot move. Check nozzle, board and path clearance. One MoveL is limited to {context.get('return_travel_limit_mm', 100.):g} mm and 20°; "
                           'the target must be inside Studio plane bounds. Vacuum is not operated.\n\n'
                           '返回全局平面标定中首个 XY 位姿（即三个偏航采样的轴心）？这是真实运动，请确认吸嘴、工件及运动空间。')
                 if QMessageBox.question(self, 'Review yaw-pivot return / 确认返回偏航轴心', prompt,
@@ -398,7 +434,7 @@ class BacktrackingWindow(QDialog):
             for w in (self.target_record, self.apply_offset, self.combined,
                       self.secondary_teach, self.secondary_correct, self.record,
                       self.teach, self.align, self.return_yaw_pivot,
-                      self.xy_tolerance, self.yaw_tolerance): w.setEnabled(False)
+                      self.xy_tolerance, self.yaw_tolerance, self.return_limit): w.setEnabled(False)
             self.cancel.setEnabled(True)
             self.status.setText('Working… / 正在处理…')
             job.start()

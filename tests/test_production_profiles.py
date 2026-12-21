@@ -146,6 +146,62 @@ def test_backtracking_template_survives_profile_save_and_save_as(tmp_path):
         reopened.save_pickup_offset('A', offset)
 
 
+def test_planar_verification_limits_are_validated_and_survive_profile_resave(tmp_path):
+    store = ProductionProfileStore(tmp_path/'profiles')
+    sources = {}
+    for key, suffix in [('cad', '.dxf'), ('intrinsics', '.json'), ('sift', '.npz')]:
+        path = tmp_path/f'{key}{suffix}'; path.write_bytes(b'fixture'); sources[key] = path
+    kwargs = dict(camera_identity={'backend': 'mindvision', 'serial': 'SN'},
+                  parameters=camera_parameters(), image_size=(1600, 1200),
+                  board_layer='BOARD', sources=sources, anchor_recipe=anchor_recipe())
+    store.save('limits', **kwargs)
+    store.save_planar_verification_settings('limits', 1.3, 4.7)
+    assert store.planar_verification_settings('limits') == {
+        'z_tolerance_mm': 1.3, 'max_correction_mm': 4.7}
+    store.save('limits', **kwargs, overwrite=True)
+    reopened = ProductionProfileStore(tmp_path/'profiles')
+    assert reopened.planar_verification_settings('limits') == {
+        'z_tolerance_mm': 1.3, 'max_correction_mm': 4.7}
+    with pytest.raises(ValueError, match='supported limits'):
+        reopened.save_planar_verification_settings('limits', .05, 4.7)
+
+
+def test_pick_place_cycle_settings_are_profile_scoped_and_preserved_on_save(tmp_path):
+    store = ProductionProfileStore(tmp_path/'profiles')
+    sources = {}
+    for key, suffix in [('cad', '.dxf'), ('intrinsics', '.json'), ('sift', '.npz')]:
+        path = tmp_path/f'{key}{suffix}'; path.write_bytes(b'fixture'); sources[key] = path
+    kwargs = dict(camera_identity={'backend': 'mindvision', 'serial': 'SN'},
+                  parameters=camera_parameters(), image_size=(1600, 1200),
+                  board_layer='BOARD', sources=sources, anchor_recipe=anchor_recipe())
+    store.save('cycle', **kwargs)
+    assert store.pick_place_cycle_settings('cycle')['transport_segment_limit_mm'] == 100.
+    assert store.pick_place_cycle_settings('cycle')['placement_checkpoint'] is None
+    settings = {'pickup_descent_mm': -18.5, 'speed_percent': 4.,
+                'transport_segment_limit_mm': 400.,
+                'route_poses_base': [[300., 0., 220., 180., 0., 0.]]}
+    from test_backtracking import Scene, placement_checkpoint
+    settings['placement_checkpoint'] = placement_checkpoint(Scene())
+    store.save_pick_place_cycle_settings('cycle', settings)
+    store.save_return_travel_limit('cycle', 350.)
+    store.save('cycle', **kwargs, overwrite=True)
+    reopened = ProductionProfileStore(tmp_path/'profiles')
+    assert reopened.pick_place_cycle_settings('cycle') == settings
+    assert reopened.load('cycle')['return_travel_limit_mm'] == 350.
+    for value in [0, 1001, float('nan'), float('inf')]:
+        with pytest.raises(ValueError, match='between 1 and 1000'):
+            reopened.save_return_travel_limit('cycle', value)
+        with pytest.raises(ValueError, match='Transport segment'):
+            reopened.save_pick_place_cycle_settings('cycle', dict(settings, transport_segment_limit_mm=value))
+    with pytest.raises(ValueError, match='relative Z'):
+        reopened.save_pick_place_cycle_settings('cycle', {**settings, 'pickup_descent_mm': 0.})
+    for field, value in [('tcp_base', [1., 2.]), ('plane_xyz', [0., 0., float('nan')]),
+                         ('tool_signature', '')]:
+        bad = dict(settings['placement_checkpoint'], **{field: value})
+        with pytest.raises(ValueError, match='Placement checkpoint'):
+            reopened.save_pick_place_cycle_settings('cycle', dict(settings, placement_checkpoint=bad))
+
+
 def test_secondary_fixture_baseline_survives_profile_overwrite(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import numpy as np

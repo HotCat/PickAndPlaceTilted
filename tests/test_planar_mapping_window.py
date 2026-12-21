@@ -36,6 +36,36 @@ class _Camera(QWidget):
         super().__init__()
         self._signals = _CameraSignals()
         self.snapshot_ready = self._signals.snapshot_ready
+        self._active_production_profile = ''
+
+
+def test_planar_limits_load_and_save_with_active_production_profile():
+    class Store:
+        values = {'z_tolerance_mm': 1.2, 'max_correction_mm': 4.5}
+        def planar_verification_settings(self, name):
+            assert name == 'H89A'
+            return dict(self.values)
+        def save_planar_verification_settings(self, name, z_tolerance, max_correction):
+            assert name == 'H89A'
+            self.values = {'z_tolerance_mm': z_tolerance, 'max_correction_mm': max_correction}
+    app = QApplication.instance() or QApplication([])
+    camera = _Camera()
+    camera._active_production_profile = 'H89A'
+    store = Store()
+    camera._production_store = lambda: store
+    window = PlanarMappingWindow(camera, link=type('Link', (), {'state': lambda _self: {}})())
+    try:
+        assert window.z_tolerance.value() == pytest.approx(1.2)
+        assert window.move_cap.value() == pytest.approx(4.5)
+        window.z_tolerance.setValue(1.7)
+        window.move_cap.setValue(6.2)
+        assert store.values == {'z_tolerance_mm': 1.7, 'max_correction_mm': 6.2}
+        window.close()
+        window = PlanarMappingWindow(camera, link=type('Link', (), {'state': lambda _self: {}})())
+        assert window.z_tolerance.value() == pytest.approx(1.7)
+        assert window.move_cap.value() == pytest.approx(6.2)
+    finally:
+        window.close(); camera.close(); app.processEvents()
 
 
 class TestPlanarWindowUi:

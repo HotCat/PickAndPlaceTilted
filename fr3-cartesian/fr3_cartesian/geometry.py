@@ -183,7 +183,14 @@ def check_current_plane_position(plane, current_base, bounds):
 
 
 def checked_target(plane, current_base, target, orientation, bounds, max_distance=100,
-                  rotation_step=0, coordinated_planar=False, reviewed_pose=False):
+                  rotation_step=0, coordinated_planar=False, reviewed_pose=False,
+                  return_travel_limit_mm=None):
+    if return_travel_limit_mm is not None:
+        limit = float(return_travel_limit_mm)
+        if (not math.isfinite(limit) or not 1. <= limit <= 1000. or
+                not reviewed_pose or coordinated_planar or rotation_step):
+            raise OperatorValueError('Invalid reviewed return-to-vision travel limit (1–1000 mm)')
+        max_distance = limit
     xyz = vector(target, 3)
     current = vector(current_base, 6)
     check_current_plane_position(plane, current, bounds)
@@ -209,7 +216,7 @@ def checked_target(plane, current_base, target, orientation, bounds, max_distanc
                 'difference {difference:.4f} mm exceeds 0.05 mm',
                 current_z=current_z, target_z=float(xyz[2]), difference=abs(float(xyz[2])-current_z))
     if reviewed_pose:
-        max_distance = min(max_distance, 100.)
+        max_distance = min(max_distance, 100. if return_travel_limit_mm is None else limit)
     if np.linalg.norm(np.array(result[:3])-current[:3]) > max_distance:
         raise OperatorValueError("Single move exceeds {max_distance:g} mm; use smaller moves", max_distance=max_distance)
     difference = rotation(current[3:]).T @ rotation(orientation)
