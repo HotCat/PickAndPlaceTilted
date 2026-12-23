@@ -28,6 +28,9 @@ class RobotClient(QObject):
         self.stream_state_at = 0.
         self.stream_stopping = False
         self.servo_may_be_active = False
+        self.lua_may_be_active = False
+        self.production_active = False
+        self.production_feedback_at = 0.
         self.plane_jog_token = None
         self.plane_jog_cancel_at = None
         self.timer = QTimer(self)
@@ -37,7 +40,7 @@ class RobotClient(QObject):
 
     @property
     def busy(self):
-        return self.stream_token is not None or (self.pending is not None and self.pending[1] != 'read') or self.queued_command is not None or self.stop_process is not None
+        return self.production_active or self.stream_token is not None or (self.pending is not None and self.pending[1] != 'read') or self.queued_command is not None or self.stop_process is not None
 
     @property
     def reading(self):
@@ -66,7 +69,9 @@ class RobotClient(QObject):
             if self.reading:
                 self.queued_command = (method, args)
                 return True
-        if self.busy or self.process is None:
+        production_command = method in ('lua_phase','lua_end') and self.production_active
+        blocked = (self.pending is not None or self.stop_process is not None or self.queued_command is not None) if production_command else self.busy
+        if blocked or self.process is None:
             return False
         if self.reading:
             if method == 'read':
@@ -78,6 +83,8 @@ class RobotClient(QObject):
         return self.send(method, args)
 
     def send(self, method, args=None):
+        if method in ('lua_preload', 'lua_sequence', 'lua_begin','lua_phase','lua_end'):
+            self.lua_may_be_active = True
         if method == 'servo_start':
             self.servo_may_be_active = True
             self.stream_stopping = False
@@ -160,8 +167,11 @@ class RobotClient(QObject):
                     elif response['event'] == 'servo_error':
                         self.stream_token = None
                         self.failed.emit(Message.from_payload(response['error']))
+                    elif response['event'] == 'production_error':
+                        self.failed.emit(Message.from_payload(response['error']))
                     elif response['event'] == 'move_state':
-                        if self.pending and self.pending[1] in ('move', 'move_blended_route', 'move_spline'):
+                        if self.production_active or (self.pending and self.pending[1] in ('move', 'move_blended_route', 'move_spline', 'lua_sequence', 'lua_preload','lua_begin','lua_phase','lua_end')):
+                            self.production_feedback_at = time.monotonic()
                             self.completed.emit('move_state', response['result'])
                     elif response['event'] == 'route_feedback_error':
                         if self.pending and self.pending[1] in ('move_blended_route', 'move_spline'):
@@ -192,11 +202,20 @@ class RobotClient(QObject):
                     if 'error' in response:
                         self.queued_command = None
                         message = Message.from_payload(response['error'])
-                        if method in ('move', 'servo_start') and response.get('recoverable') is True:
+                        if method in ('move', 'servo_start', 'lua_preload','lua_begin','lua_phase','lua_end') and response.get('recoverable') is True:
+                            if method == 'lua_preload':
+                                # Worker explicitly guarantees no program was started.
+                                self.lua_may_be_active = False
                             self.rejected.emit(message)
                         else:
                             self.failed.emit(message)
                     else:
+                        if method in ('lua_begin','lua_phase','lua_end'):
+                            self.production_active = bool(response['result'].get('production'))
+                            self.production_feedback_at = time.monotonic()
+                            self.lua_may_be_active = self.production_active
+                        elif method in ('lua_preload', 'lua_sequence'):
+                            self.lua_may_be_active = False
                         queued, self.queued_command = self.queued_command, None
                         if queued:
                             self.send(*queued)
@@ -209,12 +228,21 @@ class RobotClient(QObject):
         self.diagnostic.emit(bytes(self.process.readAllStandardError()).decode(errors='replace').strip())
 
     def exited(self, code, status):
-        if self.pending or self.stream_token is not None:
+        if self.pending or self.stream_token is not None or self.production_active:
             self.pending = None
             self.stream_token = None
+            self.production_active = False
             self.failed.emit(Message('SDK worker exited ({code})', {'code': code}))
 
     def watchdog(self):
+        # A resident program is still owned while no command is pending. The
+        # ordinary RPC timeout cannot detect a frozen worker in that idle gap.
+        # Keep the Lua stop flag until the independent stop is acknowledged.
+        if self.production_active and self.pending is None and time.monotonic()-self.production_feedback_at > 1.2:
+            self.shutdown()
+            self.stop()
+            self.failed.emit(Message('Production feedback timed out. Motion disabled; reconnect required.'))
+            return
         if self.plane_jog_cancel_at is not None and time.monotonic()-self.plane_jog_cancel_at > 2:
             # A blocked SDK call cannot consume release. Invalidate its owner
             # before the independent stop, so it cannot dispatch late motion.
@@ -229,7 +257,7 @@ class RobotClient(QObject):
             self.failed.emit(Message('Velocity feedback timed out. Motion disabled; reconnect required.'))
             return
         if self.pending:
-            limit = 70 if self.pending[1] == 'move_blended_route' else 20 if self.pending[1] in ('connect', 'move') else 4
+            limit = 180 if self.pending[1] in ('lua_preload', 'lua_sequence','lua_begin','lua_phase','lua_end') else 70 if self.pending[1] == 'move_blended_route' else 20 if self.pending[1] in ('connect', 'move') else 4
             if time.monotonic()-self.pending[2] > limit:
                 connecting = self.pending[1] == 'connect'
                 self.shutdown()
@@ -248,7 +276,7 @@ class RobotClient(QObject):
         proc = QProcess(self)
         self.stop_process = proc
         proc.setProgram(sys.executable)
-        proc.setArguments(['-m', 'fr3_cartesian.worker', '--stop-servo' if self.servo_may_be_active else '--stop', self.ip])
+        proc.setArguments(['-m', 'fr3_cartesian.worker', '--stop-lua' if self.lua_may_be_active else '--stop-servo' if self.servo_may_be_active else '--stop', self.ip])
         proc.finished.connect(self.stop_finished)
         proc.start()
         QTimer.singleShot(5500, lambda: proc.kill() if self.stop_process is proc and proc.state() != QProcess.NotRunning else None)
@@ -260,10 +288,13 @@ class RobotClient(QObject):
             self.diagnostic.emit(Message('Stop was not confirmed: {detail}', {'detail': bytes(proc.readAllStandardError()).decode(errors='replace')}))
         else:
             self.servo_may_be_active = False
+            self.lua_may_be_active = False
         self.stopped.emit(code == 0)
         proc.deleteLater()
 
     def shutdown(self):
+        self.production_active = False
+        self.production_feedback_at = 0.
         self.plane_jog_token = None
         self.plane_jog_cancel_at = None
         self.stream_token = None

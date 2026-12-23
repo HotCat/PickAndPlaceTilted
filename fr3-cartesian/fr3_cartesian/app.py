@@ -81,6 +81,9 @@ class MainWindow(QMainWindow):
         self.connected = False
         self.state = None
         self.state_time = 0.
+        self.lua_runtime = None
+        self.lua_preload_error = None
+        self.lua_heartbeat_at = 0.
         self.tool_samples = []
         self.samples_reference = 'robot_base'
         self.tool_result = None
@@ -1079,6 +1082,13 @@ class MainWindow(QMainWindow):
         bar.setValue(bar.maximum())
 
     def failure(self, text):
+        message = text if isinstance(text, Message) else Message('Operation failed: {detail}', {'detail': text})
+        if self.camera_motion and self.camera_motion.get('status') == 'pending':
+            # Preserve the matching worker failure before disconnect clears
+            # readiness/TCP identity. Otherwise Preview reports a misleading
+            # session change and the heartbeat still sees a pending command.
+            self.camera_motion = dict(self.camera_motion, status='failed', error=message.english())
+        self.lua_runtime = None
         was_connected = self.connected
         self.yaw_pivot_return_pending = False
         self.orientation_alignment_pending = False
@@ -1088,7 +1098,6 @@ class MainWindow(QMainWindow):
         self.repeat_direction = None
         self.disarm()
         self.teach_enabled.setChecked(False)
-        message = text if isinstance(text, Message) else Message('Operation failed: {detail}', {'detail': text})
         self.log('ERROR: {reason}', reason=message)
         # Never continue on a command or telemetry failure; drop pending SDK work.
         self.connected = False
@@ -1099,6 +1108,8 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def move_rejected(self, message):
+        preload_rejected = bool(self.camera_motion and self.camera_motion.get('status') == 'pending'
+                                and self.camera_motion.get('kind') == 'lua_preload')
         self.yaw_pivot_return_pending = False
         if self.camera_motion and self.camera_motion['status'] == 'pending':
             # MoveRejected is only emitted before the worker calls a motion
@@ -1110,8 +1121,13 @@ class MainWindow(QMainWindow):
         self.rotation_jog_pending = False
         self.task_running = False
         self.task_path = []
-        self.disarm()
-        self.log('Move not sent: {reason}. Connection remains open.', reason=message)
+        if preload_rejected:
+            self.lua_runtime = None
+            self.lua_preload_error = message.english() if isinstance(message, Message) else str(message)
+            self.log('Lua preload not started: {reason}. Connection remains open.', reason=message)
+        else:
+            self.disarm()
+            self.log('Move not sent: {reason}. Connection remains open.', reason=message)
         self.refresh()
 
     def disarm(self, *_):
@@ -1146,6 +1162,8 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def connect_robot(self):
+        self.lua_runtime = None
+        self.lua_preload_error = None
         if self.connected:
             self.stop(reason=Message('Disconnect button'))
             return
@@ -1209,16 +1227,20 @@ class MainWindow(QMainWindow):
         elif method == 'demo_pose' and self.demo_pending:
             kind, self.demo_pending = self.demo_pending, None
             self.capture(kind)
-        elif method in ('move', 'move_blended_route'):
+        elif method in ('move', 'move_blended_route', 'lua_sequence', 'lua_preload','lua_begin','lua_phase','lua_end'):
+            owned_lua = bool(method in ('lua_sequence', 'lua_preload','lua_begin','lua_phase','lua_end') and self.camera_motion and self.camera_motion.get('status') == 'pending' and self.camera_motion.get('kind') == method)
+            if method in ('lua_sequence', 'lua_preload','lua_begin','lua_phase','lua_end'):
+                self.lua_runtime = state.get('lua_runtime')
+                self.lua_preload_error = None
             vertical_camera_move = bool(method == 'move' and self.camera_motion and
                 self.camera_motion.get('status') == 'pending' and self.camera_motion.get('kind') == 'relative_z')
             if (self.camera_motion and self.camera_motion['status'] == 'pending' and
-                    (method == 'move' or self.camera_motion.get('kind') == 'blended_route')):
+                    (method == 'move' or self.camera_motion.get('kind') == 'blended_route' or owned_lua)):
                 # Couple the matching completion with this worker's final
                 # feedback, so camera cycles need not wait for extra idle polls.
                 self.camera_motion = dict(self.camera_motion, status='completed',
                                           feedback_time=self.state_time)
-            if vertical_camera_move:
+            if vertical_camera_move or owned_lua or (method == 'move_blended_route' and self.camera_motion and self.camera_motion.get('kind') == 'blended_route'):
                 # Maintain the attitude actually held by the completed Z move,
                 # rather than restoring an older yaw lock on the next segment.
                 self.orientation = list(state['tcp'][3:])
@@ -1244,7 +1266,11 @@ class MainWindow(QMainWindow):
                 self.log('Returned to first planar XY yaw pivot; orientation lock updated from feedback.')
             else:
                 self.log('Plane jog stopped on release' if method == 'move' and state.get('plane_jog_stopped') else
-                         'Blended transit completed' if method == 'move_blended_route' else 'Linear move completed')
+                         'Blended transit completed' if method == 'move_blended_route' else
+                         'Controller Lua preload/probe completed' if method == 'lua_preload' else
+                         'Controller Lua batch completed; stopped endpoint and Manual mode verified' if method == 'lua_sequence' else
+                         'Production Lua active; TCP stopped at verified phase endpoint' if method in ('lua_begin','lua_phase') else
+                         'Production ended; Manual mode verified' if method == 'lua_end' else 'Linear move completed')
             if self.task_running:
                 self.task_index = (self.task_batch_end+1 if method == 'move_blended_route' else self.task_index+1)
                 # This short event-loop handoff is only scheduling slack. It
@@ -1311,7 +1337,13 @@ class MainWindow(QMainWindow):
             camera_motion_capabilities=['coordinated_xy_yaw', 'motion_outcomes', 'planar_yaw_pivot_return',
                                         'single_nozzle_offset', 'blended_transport_route',
                                         'camera_orientation_alignment', 'configurable_vision_return',
-                                        'configurable_transport_limit'],
+                                        'configurable_transport_limit', 'controller_lua_v1','controller_lua_resident_v3'],
+            lua_runtime=self.lua_runtime, lua_preload_error=self.lua_preload_error,
+            production=feedback.get('production'),
+            production_ready=bool(real and fresh and safe and self.tool_applied and feedback.get('user')==0 and feedback.get('enabled') and feedback.get('stopped')
+                and feedback.get('mode')==0 and not feedback.get('program_stopped')
+                and feedback.get('production',{}).get('waiting') if feedback.get('production') else False),
+            cartesian_speed_percent=float(self.speed.value()),
             camera_motion=dict(self.camera_motion) if self.camera_motion else None,
             motion_ready=bool(controller_ready and self.arm.isChecked() and self.axes_verified.isChecked()
                               and camera_focus_authorized),
@@ -1344,6 +1376,36 @@ class MainWindow(QMainWindow):
                 self.stop(reason='Camera backtracking cancelled or failed during motion')
                 future.set_result(dict(accepted=True, message='Stop requested; motion disabled'))
                 return
+            if request.get('action') == 'lua-heartbeat':
+                production = (self.state or {}).get('production')
+                if production:
+                    if request.get('owner') != production['owner'] or request.get('production_id') != production['id']:
+                        raise ValueError('Production heartbeat owner/session mismatch')
+                elif not self.camera_motion or self.camera_motion.get('id') != request.get('motion_id') or self.camera_motion.get('kind') not in ('lua_sequence','lua_preload','lua_begin','lua_phase','lua_end'):
+                    raise ValueError('Lua heartbeat does not match the owned command')
+                self.lua_heartbeat_at = time.monotonic()
+                future.set_result(dict(accepted=True))
+                return
+            if request.get('action') in ('lua-phase','lua-end'):
+                snapshot = self.robot_link_snapshot()
+                production = snapshot.get('production') or {}
+                if (not snapshot.get('production_ready') or
+                        (request['action']=='lua-phase' and (not self.arm.isChecked() or
+                         not self.axes_verified.isChecked() or not snapshot['camera_focus_authorized'])) or
+                        request.get('owner') != production.get('owner') or
+                        request.get('production_id') != production.get('id') or
+                        request.get('plane_signature') != snapshot['plane_signature'] or
+                        self.client.pending is not None):
+                    raise ValueError('Production is not at an authorized idle endpoint for this owner')
+                method = 'lua_phase' if request['action']=='lua-phase' else 'lua_end'
+                args = dict(owner=production['owner'],production_id=production['id'])
+                if method=='lua_phase':
+                    args.update(step=request.get('step'),points=request.get('points'),
+                                expected_tcp=request.get('expected_tcp'),segment_limit_mm=request.get('segment_limit_mm',100.))
+                if not self.client.call(method,args):raise ValueError('Production operation could not be queued')
+                self.lua_heartbeat_at=time.monotonic()
+                self.accept_camera_motion(future,kind=method,message='Production operation queued')
+                return
             snapshot = self.robot_link_snapshot()
             if not snapshot['motion_ready']:
                 raise ValueError('FR3 Studio is not motion-ready: connect the real robot, verify TCP/base workpiece, align and verify the selected plane, then enable Cartesian motion')
@@ -1357,6 +1419,36 @@ class MainWindow(QMainWindow):
                 if (np.linalg.norm(measured[:3]-expected[:3]) > .05 or
                         np.max(np.abs((measured[3:]-expected[3:]+180.) % 360.-180.)) > .1):
                     raise ValueError('TCP moved since camera capture; acquire a new image')
+            if request.get('action') in ('lua-preload', 'lua-sequence','lua-begin'):
+                from .lua_cycle import settings as lua_settings
+                cfg = lua_settings(request.get('config'))
+                method = {'lua-preload':'lua_preload','lua-sequence':'lua_sequence','lua-begin':'lua_begin'}[request['action']]
+                if method == 'lua_begin':
+                    args=dict(config=cfg,route=request.get('route'),plane=asdict(self.current_plane()),
+                              bounds=self.limits(),owner=request.get('owner'))
+                elif method == 'lua_sequence':
+                    if self.lua_runtime and self.lua_runtime.get('protocol')==3:
+                        raise ValueError('Use the persistent production controls for this preload')
+                    if self.lua_preload_error:
+                        raise ValueError(self.lua_preload_error)
+                    if not self.lua_runtime or not self.lua_runtime.get('verified') or cfg != self.lua_runtime.get('config'):
+                        raise ValueError('Lua configuration/session changed; preload and probe before execution')
+                    if request.get('expected_tcp') is None:
+                        raise ValueError('Lua sequence requires the reviewed planning TCP pose')
+                    args = dict(config=cfg, points=request.get('points'), expected_tcp=request['expected_tcp'],
+                                plane=asdict(self.current_plane()), bounds=self.limits(),
+                                segment_limit_mm=request.get('segment_limit_mm', 100.))
+                else:
+                    self.lua_runtime = None
+                    self.lua_preload_error = None
+                    args = dict(config=cfg)
+                    if request.get('route') is not None:
+                        args.update(route=request['route'],plane=asdict(self.current_plane()),bounds=self.limits())
+                if not self.client.call(method, args):
+                    raise ValueError('Studio could not queue the Lua operation')
+                self.lua_heartbeat_at = time.monotonic()
+                self.accept_camera_motion(future, kind=method, message='Controller Lua operation queued')
+                return
             if request.get('action') == 'blended_route':
                 if 'blended_transport_route' not in snapshot['camera_motion_capabilities']:
                     raise ValueError('Restart FR3 Studio to load blended transport-route support')
@@ -1541,6 +1633,12 @@ class MainWindow(QMainWindow):
         future.set_result(dict(accepted=True, motion_id=self.camera_motion_counter, **details))
 
     def poll(self):
+        if ((self.client.production_active or (self.camera_motion and
+                self.camera_motion.get('kind') in ('lua_sequence','lua_preload','lua_begin','lua_phase','lua_end') and
+                self.camera_motion.get('status')=='pending' and self.client.busy)) and
+                time.monotonic()-self.lua_heartbeat_at > 2.):
+            self.stop(reason='Camera Lua heartbeat expired; terminate program and motion')
+            return
         if self.connected and not self.client.busy and not self.repeat_direction:
             self.client.call('read')
         self.refresh()
@@ -2165,6 +2263,9 @@ class MainWindow(QMainWindow):
         return accepted
 
     def stop(self, *, reason=None):
+        if self.camera_motion and self.camera_motion.get('status') == 'pending':
+            detail = reason.english() if isinstance(reason, Message) else str(reason or 'Manual stop request')
+            self.camera_motion = dict(self.camera_motion, status='failed', error=detail)
         self.log('Stop requested: {reason}', reason=reason or Message('Manual stop request'))
         self.task_running = False
         self.orientation_alignment_pending = False
@@ -2178,6 +2279,7 @@ class MainWindow(QMainWindow):
         self.connected = False
         self.tool_applied = False
         self.orientation = None
+        self.lua_runtime = None
         # Kill SDK work before sending Stop: no late request can move after the stop.
         self.client.shutdown()
         self.client.stop()
@@ -2400,6 +2502,11 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def closeEvent(self, event):
+        # Closed windows can remain alive through Qt signal references. Stop
+        # polling/lease timers so they cannot refresh or act on an old session.
+        self.timer.stop()
+        self.client.timer.stop()
+        self.plane_repeat_timer.stop()
         self.autosave()
         if self.connected or self.client.busy:
             self.stop(reason=Message('Application closing'))

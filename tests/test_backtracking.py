@@ -297,6 +297,7 @@ def test_cycle_transport_uses_blended_base_route_then_secondary_fixture_check(mo
         'Blended transport: moving to fixture approach',
         'Blended transport: completed; stationary fixture endpoint verified',
         'Secondary fixture correction: capturing, measuring and correcting',
+        'Secondary vision timing: capture/feedback 0.000 s, registration 0.000 s, final feedback 0.000 s',
         'Secondary fixture correction: completed',
     ]
 

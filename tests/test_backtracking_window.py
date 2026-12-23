@@ -8,7 +8,7 @@ import pytest
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QWidget, QMessageBox
 
 from pcbvision.backtracking_window import BacktrackingWindow
 from test_backtracking import Scene, placement_checkpoint
@@ -384,6 +384,7 @@ def test_supervised_cycle_settings_and_touch_z_are_saved_in_active_profile():
             assert dialog.speed.value() == 3.
             assert dialog.routes.rowCount() == 1
             assert dialog.placement_checkpoint is None
+            assert not dialog.start_combined.isEnabled()
             assert 'not taught' in dialog.destination.text()
             dialog.review.setChecked(True)
             assert not dialog.start_pickup.isEnabled()
@@ -397,6 +398,22 @@ def test_supervised_cycle_settings_and_touch_z_are_saved_in_active_profile():
             assert '12.000, 23.000, 55.000' in dialog.destination.text()
             dialog.review.setChecked(True)
             assert dialog.start_pickup.isEnabled()
+            assert dialog.start_combined.isEnabled()
+            with patch('pcbvision.pick_place_cycle_window.QMessageBox.question', return_value=QMessageBox.No), \
+                    patch.object(dialog, '_start_job') as start:
+                dialog.start_combined.click()
+                start.assert_not_called()
+            with patch('pcbvision.pick_place_cycle_window.QMessageBox.question', return_value=QMessageBox.Yes), \
+                    patch.object(dialog, '_get_context', return_value=(context, settings)), \
+                    patch.object(dialog, '_start_job') as start:
+                dialog.start_combined.click()
+                start.assert_called_once_with(context, 'combined', settings)
+            dialog.pickup_ready = True
+            dialog.refresh_controls()
+            assert not dialog.start_combined.isEnabled()
+            assert dialog.continue_transport.isEnabled()
+            dialog.pickup_ready = False
+            dialog.refresh_controls()
             dialog.speed.setValue(5.)
             assert store.saved['speed_percent'] == 5.
             assert dialog.segment_limit.value() == 100.
@@ -518,7 +535,7 @@ def test_transport_job_passes_profile_segment_limit_after_ascent():
     assert stages[1].startswith('Relative ascent to vision Z: completed in ')
 
 
-@pytest.mark.parametrize('mode', ['pickup', 'transport'])
+@pytest.mark.parametrize('mode', ['pickup', 'transport', 'combined'])
 def test_cycle_without_checkpoint_refuses_before_any_motion(mode):
     from pcbvision.pick_place_cycle_window import CycleJob
     app = QApplication.instance() or QApplication([])
@@ -587,10 +604,62 @@ def test_transport_cycle_replays_ascent_drift_before_dispatching_route(accurate_
         assert not failures and len(successes) == 1
         assert [command[0] for command in scene.commands] == ['ascent', 'route']
         assert stages[1].startswith('Relative ascent to vision Z: completed in ')
-        assert stages[-1] == 'Secondary fixture correction: completed'
+        assert stages[-2] == 'Secondary fixture correction: completed'
+        assert stages[-1].startswith('Transport and secondary correction: completed in ')
         assert scene.stops == 0
     else:
         assert not successes and 'Relative Z endpoint outside tolerance' in failures[0]
         assert [command[0] for command in scene.commands] == ['ascent']
         assert stages == ['Relative ascent to vision Z: started']
         assert scene.stops == 1
+
+
+@pytest.mark.parametrize('outcome', ['success', 'descent_failure', 'cancel_after_descent', 'image_failure'])
+def test_continuous_cycle_order_timing_and_failure_boundaries(outcome):
+    from pcbvision.pick_place_cycle_window import CycleJob
+    app = QApplication.instance() or QApplication([])
+    scene = Scene()
+    scene.context.update(pickup_offset={'offset': True}, secondary_vision={'baseline': True})
+    job = CycleJob(scene.context, 'combined', -4., [], 4.,
+                   placement_checkpoint=placement_checkpoint(scene))
+    stages, successes, failures, calls = [], [], [], []
+    job.stage_changed.connect(stages.append)
+    job.succeeded.connect(successes.append)
+    job.failed.connect(failures.append)
+    clock = [100.]
+
+    def operation(name):
+        def run(*args, **kwargs):
+            calls.append(name)
+            clock[0] += 1.
+            if name == 'descent' and outcome == 'descent_failure':
+                raise ValueError('Endpoint outside tolerance')
+            if name == 'descent' and outcome == 'cancel_after_descent':
+                job.cancel.set()
+            if name == 'transport' and outcome == 'image_failure':
+                raise ValueError('Robot moved during camera exposure; discard this frame')
+            return {'stage': name}
+        return run
+
+    with patch('pcbvision.pick_place_cycle_window.RobotStudioLink'), \
+            patch('pcbvision.pick_place_cycle_window.AlignmentRunner') as runner_class, \
+            patch('pcbvision.pick_place_cycle_window.time.monotonic', side_effect=lambda: clock[0]):
+        runner = runner_class.return_value
+        runner.align_and_return_to_vision.side_effect = operation('return')
+        runner.align_and_apply_pickup_offset.side_effect = operation('align')
+        runner.move_relative_z.side_effect = lambda dz: operation('descent' if dz < 0 else 'ascent')()
+        runner.transport_to_fixture.side_effect = operation('transport')
+        job.run()
+    if outcome in ('descent_failure', 'cancel_after_descent'):
+        assert calls == ['return', 'align', 'descent']
+    else:
+        assert calls == ['return', 'align', 'descent', 'ascent', 'transport']
+    if outcome == 'success':
+        assert not failures and len(successes) == 1
+        assert successes[0]['elapsed_seconds'] == 5.
+        assert successes[0]['descent']['stage'] == 'descent'
+        assert successes[0]['correction']['stage'] == 'transport'
+        assert stages[-1] == 'Combined pickup + transport: completed in 5.00 s total'
+    else:
+        assert len(failures) == 1 and not successes
+        assert stages[-1].startswith('Combined pickup + transport: stopped after ')

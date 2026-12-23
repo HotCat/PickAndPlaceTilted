@@ -24,9 +24,15 @@ ROUTE_ORIENTATION_TOLERANCE = 0.02  # rotation-matrix norm, approximately 1 degr
 
 
 class NoRetryTransport(xmlrpc.client.Transport):
+    # Lua and feedback use separate sockets. During resident production this
+    # HTTP connection may be unused long enough for the controller to retire it.
+    # Replace it BEFORE the next write; never replay an uncertain RPC afterward.
+    IDLE_CONNECTION_SECONDS = 2.0
+
     def __init__(self, timeout=2.0):
         super().__init__()
         self.timeout = float(timeout)
+        self.last_response_at = None
 
     def make_connection(self, host):
         conn = super().make_connection(host)
@@ -35,8 +41,14 @@ class NoRetryTransport(xmlrpc.client.Transport):
 
     def request(self, host, handler, request_body, verbose=False):
         # The SDK retries socket errors indefinitely; surface them without replaying motion.
+        if (self.last_response_at is not None and
+                time.monotonic()-self.last_response_at >= self.IDLE_CONNECTION_SECONDS):
+            self.close()
+        self.last_response_at = None
         try:
-            return self.single_request(host, handler, request_body, verbose)
+            result = self.single_request(host, handler, request_body, verbose)
+            self.last_response_at = time.monotonic()
+            return result
         except OSError as exc:
             raise OperatorError("Controller communication failed: {detail}", detail=str(exc)) from exc
 
@@ -158,14 +170,16 @@ class Session:
                 raise OperatorError("Robot feedback connection failed at {ip}:20004. Check controller services and network.", ip=ip)
             if not Robot.RPC.is_conect:
                 raise OperatorError("Robot command connection failed at {ip}:20003. Check controller services and network.", ip=ip)
-            initial_frame = self.robot.robot_state_pkg.frame_cnt
-            if not isinstance(initial_frame, int):
-                raise OperatorError("No live state frames. Check SDK/firmware compatibility and port 20004")
-            self.frame = initial_frame
+            # The SDK constructor can return before the first packet arrives;
+            # robot_state_pkg is still the ctypes class at that instant. Wait
+            # for our receiver's validated sample instead of treating its field
+            # descriptor as an immediate SDK/firmware incompatibility.
             for _ in range(100):
-                time.sleep(0.02)
-                if int(self.robot.robot_state_pkg.frame_cnt) != self.frame:
+                sample = getattr(self.robot, '_fr3_feedback_sample', None)
+                if sample is not None and 0 <= time.monotonic()-sample[1] < .8:
+                    self.frame = int(sample[0].frame_cnt)
                     break
+                time.sleep(0.02)
             else:
                 raise OperatorError("No live state frames. Check SDK/firmware compatibility and port 20004")
             self.frame_time = time.monotonic()
@@ -670,7 +684,30 @@ class Session:
             raise OperatorError('Motion did not reach the target within 15 seconds')
         return self.read()
 
-    def route_feedback(self, verified):
+    def lua_preload(self, config, route=None, plane=None, bounds=None):
+        if route is not None:
+            from .lua_production import prepare
+            return prepare(self, config, route, plane, bounds)
+        from .lua_cycle import preload
+        return preload(self, config)
+
+    def lua_begin(self, **kwargs):
+        from .lua_production import begin
+        return begin(self, **kwargs)
+
+    def lua_phase(self, **kwargs):
+        from .lua_production import phase
+        return phase(self, **kwargs)
+
+    def lua_end(self, **kwargs):
+        from .lua_production import end
+        return end(self, **kwargs)
+
+    def lua_sequence(self, **kwargs):
+        from .lua_cycle import sequence
+        return sequence(self, **kwargs)
+
+    def route_feedback(self, verified, expected_mode=1):
         """Read the independent state socket without using the busy RPC proxy.
 
         The route preflight verifies tool offsets and base workpiece 0 via RPC.
@@ -688,8 +725,8 @@ class Session:
             raise OperatorError('Controller tool/workpiece changed during blended transport')
         errors = [int(pkg.main_code), int(pkg.sub_code)]
         safe = not any((pkg.EmergencyStop, pkg.collisionState, pkg.safety_stop0_state, pkg.safety_stop1_state))
-        if not safe or any(errors) or not pkg.rbtEnableState or int(pkg.robot_mode) != 1:
-            raise OperatorError('Controller safety, enable, mode or fault changed during blended transport')
+        if not safe or any(errors) or not pkg.rbtEnableState or int(pkg.robot_mode) != expected_mode:
+            raise OperatorError('Controller safety, enable, mode or fault changed during transport')
         tcp = vector(pkg.tl_cur_pos, 6)
         offset = vector(verified['tool_offset'], 6)
         flange_r = rotation(tcp[3:]) @ rotation(offset[3:]).T
@@ -875,10 +912,11 @@ class Session:
         return self.read()
 
 
-def stop_robot(ip, servo=False):
+def stop_robot(ip, servo=False, lua=False):
     # Independent of the SDK owner, including a blocked MoveL. Never retry a command.
     errors = []
-    for method in (('ImmStopJOG', 'StopMotion', 'ServoMoveEnd') if servo else ('ImmStopJOG', 'StopMotion')):
+    methods = ('ProgramStop', 'StopMotion') if lua else (('ImmStopJOG', 'StopMotion', 'ServoMoveEnd') if servo else ('ImmStopJOG', 'StopMotion'))
+    for method in methods:
         try:
             with proxy(ip) as rpc:
                 check(getattr(rpc, method)(), method)
@@ -889,15 +927,15 @@ def stop_robot(ip, servo=False):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] in ('--stop', '--stop-servo'):
+    if len(sys.argv) == 3 and sys.argv[1] in ('--stop', '--stop-servo', '--stop-lua'):
         try:
-            stop_robot(sys.argv[2], servo=sys.argv[1] == '--stop-servo')
+            stop_robot(sys.argv[2], servo=sys.argv[1] == '--stop-servo', lua=sys.argv[1] == '--stop-lua')
         except Exception as exc:
             print(str(exc), file=sys.stderr)
             sys.exit(1)
         return
     session = Session()
-    allowed = {'connect', 'read', 'capture', 'select_base_frame', 'apply_plane', 'apply_tool', 'verify_tool', 'start_jog', 'stop_jog', 'move', 'move_blended_route', 'move_spline', 'demo_pose', 'servo_start', 'servo_end'}
+    allowed = {'connect', 'read', 'capture', 'select_base_frame', 'apply_plane', 'apply_tool', 'verify_tool', 'start_jog', 'stop_jog', 'move', 'move_blended_route', 'move_spline', 'demo_pose', 'servo_start', 'servo_end', 'lua_preload', 'lua_sequence', 'lua_begin', 'lua_phase', 'lua_end'}
     inbox = CommandInput(sys.stdin.fileno())
     session.move_cancelled = inbox.cancelled
     next_tick, next_state = 0., 0.
@@ -921,7 +959,7 @@ def main():
 
     try:
         while True:
-            timeout = max(0., next_tick-time.monotonic()) if session.servo else None
+            timeout = max(0., next_tick-time.monotonic()) if session.servo else (.05 if getattr(session,'production',None) else None)
             inbox.poll(0 if inbox.requests else timeout)
             if inbox.requests:
                 while inbox.requests:
@@ -937,6 +975,8 @@ def main():
                     try:
                         if request['method'] not in allowed:
                             raise OperatorValueError('Unknown command')
+                        if getattr(session,'production',None) and request['method'] not in {'lua_phase','lua_end'}:
+                            raise MoveRejected('End production before using other robot commands')
                         if session.servo and request['method'] not in {'servo_end', 'read'}:
                             raise OperatorError('Finish joystick velocity motion before another controller command')
                         with contextlib.redirect_stdout(sys.stderr):
@@ -951,6 +991,13 @@ def main():
                         reply(dict(id=request['id'], error=error_message(exc).payload(), recoverable=isinstance(exc, MoveRejected)))
             if inbox.closed:
                 break
+            if getattr(session,'production',None):
+                try:
+                    from .lua_production import tick
+                    with contextlib.redirect_stdout(sys.stderr):
+                        tick(session)
+                except Exception as exc:
+                    reply(dict(event='production_error',error=error_message(exc).payload()))
             now = time.monotonic()
             if session.servo and now >= next_tick:
                 try:
@@ -968,9 +1015,16 @@ def main():
                 except Exception as exc:
                     fail_stream(exc)
     finally:
+        if getattr(session,'production',None):
+            from .lua_production import abort
+            with contextlib.redirect_stdout(sys.stderr):
+                abort(session)
         if session.servo:
             with contextlib.redirect_stdout(sys.stderr):
                 session.servo_end(session.servo['token'], 'input_closed')
+        runtime = getattr(session, 'lua_runtime', None)
+        if runtime and runtime.get('_channel') is not None:
+            runtime['_channel'].close()
 
 
 if __name__ == '__main__':

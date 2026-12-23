@@ -186,7 +186,10 @@ def test_pick_place_cycle_settings_are_profile_scoped_and_preserved_on_save(tmp_
     store.save_return_travel_limit('cycle', 350.)
     store.save('cycle', **kwargs, overwrite=True)
     reopened = ProductionProfileStore(tmp_path/'profiles')
-    assert reopened.pick_place_cycle_settings('cycle') == settings
+    loaded = reopened.pick_place_cycle_settings('cycle')
+    assert loaded['execution_mode'] == 'client'
+    assert loaded['lua']['vacuum']['enabled'] is False
+    assert {k: loaded[k] for k in settings} == settings
     assert reopened.load('cycle')['return_travel_limit_mm'] == 350.
     for value in [0, 1001, float('nan'), float('inf')]:
         with pytest.raises(ValueError, match='between 1 and 1000'):

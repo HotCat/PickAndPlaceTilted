@@ -35,6 +35,25 @@ def calibrated_session():
     return s, p
 
 
+def test_connect_waits_for_first_validated_packet_instead_of_ctypes_placeholder(monkeypatch,tmp_path):
+    class Robot:
+        is_conect=True
+        sock_cli_state_state=True
+        robot_state_pkg=SimpleNamespace(frame_cnt=object())
+        def __init__(self,ip):pass
+        def GetSDKVersion(self):return 0,['offline test SDK']
+    monkeypatch.setattr(sys,'path',list(sys.path))
+    monkeypatch.setitem(sys.modules,'fairino',SimpleNamespace(Robot=SimpleNamespace(RPC=Robot,__file__='test.py')))
+    session=Session();ticks=[]
+    def sleep(delay):
+        ticks.append(delay)
+        session.robot._fr3_feedback_sample=(SimpleNamespace(frame_cnt=23),time.monotonic())
+    monkeypatch.setattr('fr3_cartesian.worker.time.sleep',sleep)
+    monkeypatch.setattr(session,'read',lambda:{'connected':True})
+    assert session.connect(False,sdk_path=str(tmp_path))=={'connected':True}
+    assert ticks==[.02] and session.frame==23
+
+
 def test_motion_rpc_transport_allows_blocking_move_l_but_stop_transport_stays_short():
     assert NoRetryTransport(65).make_connection('controller:20003').timeout == 65
     assert NoRetryTransport().make_connection('controller:20003').timeout == 2
@@ -201,6 +220,39 @@ def test_transport_does_not_retry_uncertain_command(monkeypatch):
     with pytest.raises(RuntimeError, match='communication'):
         transport.request('host', '/', b'command')
     assert len(calls) == 1
+
+
+def test_transport_retires_idle_http_before_write_but_reuses_active_connection(monkeypatch):
+    transport = NoRetryTransport()
+    clock = [100.]
+    events = []
+    monkeypatch.setattr('fr3_cartesian.worker.time.monotonic', lambda: clock[0])
+    monkeypatch.setattr(transport, 'close', lambda: events.append('close'))
+    def respond(host, handler, body, verbose):
+        events.append(body)
+        return (0,)
+    monkeypatch.setattr(transport, 'single_request', respond)
+    transport.request('host', '/', b'first')
+    clock[0] += .1
+    transport.request('host', '/', b'active')
+    clock[0] += 65
+    transport.request('host', '/', b'Mode(1)')
+    assert events == [b'first', b'active', 'close', b'Mode(1)']
+
+
+def test_transport_never_replays_mode_after_idle_connection_refresh(monkeypatch):
+    import http.client
+    transport = NoRetryTransport()
+    transport.last_response_at = time.monotonic()-65
+    events = []
+    monkeypatch.setattr(transport, 'close', lambda: events.append('close'))
+    def lost(*args):
+        events.append('write')
+        raise http.client.RemoteDisconnected('response lost after write')
+    monkeypatch.setattr(transport, 'single_request', lost)
+    with pytest.raises(RuntimeError, match='communication'):
+        transport.request('host', '/', b'Mode(1)')
+    assert events == ['close', 'write']
 
 
 class FrameFeedback:

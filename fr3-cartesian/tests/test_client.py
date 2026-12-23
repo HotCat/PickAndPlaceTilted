@@ -326,3 +326,55 @@ def test_route_feedback_fault_is_delivered_while_rpc_is_pending():
     client.receive()
     assert len(events) == 1 and 'stale' in events[0].source
     assert client.pending == pending  # GUI failure handler owns stop/shutdown.
+
+
+def test_lua_pending_stream_and_abort_identity_persist_until_success():
+    app,client=bridge();process=client.process;received=[]
+    client.completed.connect(lambda method,state:received.append(method))
+    assert client.call('lua_sequence',{})
+    assert client.lua_may_be_active
+    process.output=(json.dumps(dict(event='move_state',result={'mode':0}))+'\n').encode()
+    client.receive()
+    assert received==['move_state'] and client.busy
+    process.reply(process.sent[-1],error={'key':'failure','params':{}})
+    client.receive()
+    assert client.lua_may_be_active
+    assert client.call('lua_preload',{})
+    process.reply(process.sent[-1],result={})
+    client.receive()
+    assert not client.lua_may_be_active
+
+
+def test_preload_predispatch_rejection_keeps_worker_and_clears_lua_stop_flag():
+    app,client=bridge();process=client.process;rejected=[];failed=[]
+    client.rejected.connect(rejected.append);client.failed.connect(failed.append)
+    assert client.call('lua_preload',{})
+    process.reply(process.sent[-1],error=Message('Unsupported Lua firmware').payload(),recoverable=True)
+    client.receive()
+    assert len(rejected)==1 and not failed
+    assert client.process is process and not client.lua_may_be_active and not client.busy
+
+
+def test_resident_idle_worker_exit_is_reported_with_lua_stop_still_required():
+    app,client=bridge();errors=[]
+    client.failed.connect(errors.append)
+    client.production_active=True;client.lua_may_be_active=True
+    client.exited(1,None)
+    assert errors[-1].source=='SDK worker exited ({code})'
+    assert not client.production_active and client.lua_may_be_active
+
+
+def test_resident_idle_feedback_expiry_uses_independent_stop(monkeypatch):
+    app,client=bridge();actions=[];errors=[]
+    client.production_active=True;client.lua_may_be_active=True
+    client.production_feedback_at=time.monotonic()-2
+    client.failed.connect(errors.append)
+    monkeypatch.setattr(client,'shutdown',lambda:actions.append('shutdown'))
+    monkeypatch.setattr(client,'stop',lambda:actions.append('stop'))
+    client.watchdog()
+    assert actions==['shutdown','stop'] and client.lua_may_be_active
+    assert errors[-1].source.startswith('Production feedback timed out')
+    actions.clear();errors.clear()
+    client.process.output=(json.dumps(dict(event='move_state',result={'production':{'waiting':True}}))+'\n').encode()
+    client.receive();client.watchdog()
+    assert not actions and not errors

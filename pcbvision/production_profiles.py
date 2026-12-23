@@ -211,6 +211,11 @@ class ProductionProfileStore:
         import math
         if not isinstance(settings, dict):
             raise ValueError('Invalid pick/place cycle settings in production profile')
+        from .controller_settings import settings as lua_settings
+        execution_mode = settings.get('execution_mode', 'client')
+        if execution_mode not in ('client', 'lua'):
+            raise ValueError('Unknown cycle execution mode')
+        lua = lua_settings(settings.get('lua'))
         descent = settings.get('pickup_descent_mm')
         speed = settings.get('speed_percent', 1.)
         segment_limit = ProductionProfileStore.validate_transport_segment_limit(
@@ -230,7 +235,8 @@ class ProductionProfileStore:
         checkpoint = settings.get('placement_checkpoint')
         if checkpoint is not None:
             checkpoint = ProductionProfileStore.validate_placement_checkpoint(checkpoint)
-        return {'pickup_descent_mm': None if descent is None else float(descent),
+        return {'execution_mode': execution_mode, 'lua': lua,
+                'pickup_descent_mm': None if descent is None else float(descent),
                 'speed_percent': float(speed),
                 'transport_segment_limit_mm': segment_limit,
                 'route_poses_base': [[float(value) for value in pose] for pose in poses],

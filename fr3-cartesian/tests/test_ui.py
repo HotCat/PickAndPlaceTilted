@@ -21,7 +21,16 @@ def wait_until(app, condition, seconds=5):
         if condition():
             return
         QTest.qWait(10)
-    raise AssertionError('Timed out waiting for Qt worker result')
+    # qWait delivers Qt callbacks too. The final wait can complete the request
+    # while crossing the deadline in a loaded suite; inspect that result before
+    # declaring a timeout (the worker has its own independent bounded timeout).
+    if condition():
+        return
+    details = [dict(messages=w.messages.toPlainText()[-2000:], connected=w.connected,
+                    pending=w.client.pending, production_active=w.client.production_active,
+                    process_error=w.client.process.errorString() if w.client.process else None)
+               for w in app.topLevelWidgets() if isinstance(w, MainWindow) and w.isVisible()]
+    raise AssertionError('Timed out waiting for Qt worker result: '+repr(details))
 
 
 def test_launcher_initial_settings_and_stdout_do_not_connect_robot(tmp_path, capsys):

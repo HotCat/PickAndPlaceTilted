@@ -397,6 +397,23 @@ FR3 Studio's existing sequential-IK, controller-side blended MoveL route and
 exact-stop destination endpoint. Once over the fixture it runs the one-shot
 secondary correction and stops for supervised final descent.
 
+For a continuous latency measurement, use the separate **1 + 2 Run continuous
+cycle (latency test)** button below the two stage buttons. After one initial
+confirmation it runs the same pickup and transport operations, proceeding
+directly from confirmed nozzle-touch Z to ascent without the PCB-held pause
+or a programmed pickup dwell. Arrange PCB retention externally before starting:
+the app neither controls nor verifies vacuum/gripper operation. The original
+two-stage workflow remains available for manual retention confirmation.
+
+Continuous mode requires the same taught checkpoint and route review. Cancel,
+endpoint feedback, travel limits and image-motion guards remain active; failure
+does not skip ahead to the next stage. It stops at the corrected fixture
+approach, leaving final descent manual. Stage durations and total elapsed time
+appear in the dialog and launcher log. Total time starts inside the worker
+after the confirmation dialog and ends after secondary correction; it includes
+capture, registration, motion and feedback waits, but not human confirmation
+time. A failed/cancelled run logs elapsed time without claiming completion.
+
 Relative pickup descent/ascent holds the live TCP attitude captured at dispatch,
 rather than moving back to a historical orientation lock. After completion the
 orientation lock is refreshed from the measured endpoint. The existing lock
@@ -600,3 +617,29 @@ Studio 必须已验证 TCP/基工件坐标并启用笛卡尔运动。目标须�
 自动保存），姿态变化不超过 20°。该值也用于循环的初始返回，仍为直线运动，无自动避障。
 程序会等待新鲜的停止反馈
 确认到达完整偏航轴心位姿，不会控制真空或执行取料。
+
+### Controller Lua execution and vacuum I/O
+
+The pick/place cycle window now offers **Client sequencing (debug)** and
+**Controller Lua sequencing (production)**. Lua mode preloads/probes a controller
+receiver and executes each reviewed motion batch without host round trips between
+its instructions. Vacuum DO, confirmation DI, timeout, optional dwell and the
+explicit **Ignore vacuum confirmation input** checkbox are saved in the current
+production profile. Output is disabled by default; legacy profiles stay in debug
+mode. See [controller setup, firmware limitations and the annotated wiring diagram](controller-lua-cycle.md).
+
+
+### Persistent production Lua
+
+After reviewing the carrying route and recording the placement checkpoint, use
+**Preload production Lua + route** in the cycle window. The preload is an empty
+no-motion/no-I/O test. The first production button starts one program that stays
+running across primary vision, pickup, transportation, secondary vision, and
+between buttons 1 and 2. Fixed carrying points are uploaded with the program;
+image-dependent targets are sent together at runtime.
+
+Use **End production → Manual mode** before jogging or final manual descent.
+Vacuum stays unchanged. Closing the cycle window or Cancel stops production;
+a reconnect and preload is required afterward. Editing the route, checkpoint,
+route speed, transport limit or controller configuration requires a new preload.
+Client sequencing remains the debug option.

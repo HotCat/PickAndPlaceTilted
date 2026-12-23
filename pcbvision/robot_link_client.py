@@ -155,3 +155,28 @@ class RobotStudioLink:
         if not result.get('accepted'):
             raise MotionNotAccepted(result.get('error', 'FR3 Studio rejected the transport route'))
         return result
+
+    def lua_request(self, state, action, **options):
+        """Lua operations stay in Studio's SDK owner; Preview never opens robot RPC."""
+        if action not in ('lua-preload', 'lua-sequence', 'lua-heartbeat','lua-begin','lua-phase','lua-end'):
+            raise ValueError('Unknown Lua operation')
+        descriptor = self.descriptor()
+        if descriptor['token'] != state['token']:
+            raise MotionNotAccepted('Studio session changed before Lua request')
+        payload = dict(options, token=state['token'], plane_signature=state['plane_signature'])
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{int(descriptor['port'])}/v1/{action}",
+            data=json.dumps(payload, allow_nan=False).encode(), headers={'Content-Type': 'application/json'}, method='POST')
+        try:
+            with urllib.request.urlopen(request, timeout=4.) as response:
+                result = json.loads(response.read(65536))
+        except urllib.error.HTTPError as exc:
+            result = json.loads(exc.read(65536))
+            # The bridge's 400 can be a Future timeout after the GUI queued
+            # work. Only explicit rejection/auth/unknown-path responses prove
+            # that this request did not start a command.
+            error = MotionNotAccepted if exc.code in (403, 404, 409) else RuntimeError
+            raise error(result.get('error', 'Lua request outcome is unknown')) from exc
+        if not result.get('accepted'):
+            raise MotionNotAccepted(result.get('error', 'Lua operation rejected'))
+        return result

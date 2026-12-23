@@ -71,7 +71,7 @@ class RobotLinkServer(QObject):
 
             def do_POST(self):
                 if self.path not in ('/v1/relative-move', '/v1/plane-move', '/v1/pose-move',
-                                     '/v1/blended-route', '/v1/stop'):
+                                     '/v1/blended-route', '/v1/lua-preload', '/v1/lua-sequence', '/v1/lua-heartbeat', '/v1/lua-begin', '/v1/lua-phase', '/v1/lua-end', '/v1/stop'):
                     self.respond(404, {'error': 'unknown endpoint'})
                     return
                 try:
@@ -83,6 +83,8 @@ class RobotLinkServer(QObject):
                         self.respond(403, {'accepted': False, 'error': 'invalid local session token'})
                         return
                     future = Future()
+                    if self.path.startswith('/v1/lua-'):
+                        request['action'] = self.path.removeprefix('/v1/')
                     if self.path == '/v1/stop':
                         request['action'] = 'stop'
                     owner.move_requested.emit(request, future)

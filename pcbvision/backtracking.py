@@ -413,14 +413,17 @@ class AlignmentRunner:
 
     def observe(self, motion=False, *, partial=False, capture_height=True):
         from .probe_registration import estimate_probe_pose
+        started = self.clock()
         before = self.state(motion, capture_height=capture_height)
         frame = self.capture()
         after = self.state(motion, capture_height=capture_height)
+        captured_at = self.clock()
         p0, y0 = robot_pose(before); p1, y1 = robot_pose(after)
         if np.linalg.norm(p1-p0) > .05 or abs(wrapped(y1-y0)) > .1:
-            raise ValueError('Robot moved during camera exposure; discard this frame')
+            raise ValueError(f'Robot moved during camera exposure; discard this frame (TCP delta {np.linalg.norm(p1-p0):.4f} mm, yaw {abs(wrapped(y1-y0)):.4f}°, feedback interval {after["feedback_time"]-before["feedback_time"]:.3f} s)')
         result = estimate_probe_pose(frame, self.context['board'], self.context['intrinsics'],
                                     self.context['reference'], self.context['recipe'], partial=partial)
+        registered_at = self.clock()
         # Registration can take longer than exposure. Recheck before reporting
         # convergence as well as before movement: a stale image must never
         # produce an "aligned" result after somebody has jogged the robot.
@@ -428,6 +431,10 @@ class AlignmentRunner:
         p2, y2 = robot_pose(measured)
         if np.linalg.norm(p2-p1) > .05 or abs(wrapped(y2-y1)) > .1:
             raise ValueError('Robot moved during registration; discard this image result')
+        self.stage_report(f'{"Secondary" if partial else "Primary"} vision timing: '
+                          f'capture/feedback {captured_at-started:.3f} s, '
+                          f'registration {registered_at-captured_at:.3f} s, '
+                          f'final feedback {self.clock()-registered_at:.3f} s')
         return result, measured
 
     def record_secondary_baseline(self):
@@ -458,7 +465,7 @@ class AlignmentRunner:
         validate_secondary_baseline(baseline, self.context)
         return baseline, result
 
-    def correct_secondary_fixture(self, baseline):
+    def correct_secondary_fixture(self, baseline, *, plan_only=False):
         """Move a carried PCB to the taught fixture pose with one visual correction.
 
         The estimated relative transform is treated as a camera pose change that
@@ -517,6 +524,10 @@ class AlignmentRunner:
                          angle_error_deg=virtual['angle_error_deg'],
                          xy_mm=move_xy.tolist(), yaw_deg=move_yaw,
                          label='secondary fixture correction (partial-board image)'))
+        if plan_only:
+            return dict(target_xyz=target_xyz.tolist(), target_yaw_deg=float(target_yaw),
+                        captured_state=captured, applied_yaw_deg=float(move_yaw),
+                        skipped=distance < .05 and abs(move_yaw) <= 1e-4)
         if distance < .05 and abs(move_yaw) <= 1e-4:
             return dict(skipped=True, steps=0, target_xyz=target_xyz.tolist(),
                         target_yaw_deg=target_yaw, held_z_mm=float(current_xyz[2]),
@@ -816,7 +827,7 @@ class AlignmentRunner:
                     raise RuntimeError(f'{exc}; STOP request failed: {stop_error}. Use the physical stop.') from exc
             raise
 
-    def align_and_apply_pickup_offset(self, offset):
+    def align_and_apply_pickup_offset(self, offset, *, plan_only=False):
         """Compose one image correction with the taught nozzle transform.
 
         The virtual aligned pose is never commanded. Its yaw rotates the taught
@@ -870,6 +881,8 @@ class AlignmentRunner:
                        applied_yaw_deg=float(move_yaw), post_checked=False,
                        initial_center_error_mm=correction_delta['center_error_mm'],
                        initial_yaw_error_deg=correction_delta['angle_error_deg'])
+        if plan_only:
+            return dict(summary, captured_state=captured)
         if np.linalg.norm(move_xy) < .05 and abs(move_yaw) <= 1e-4:
             return dict(summary, skipped=True, steps=0)
         try:
