@@ -24,6 +24,9 @@ def main(argv=None):
     parser.add_argument("--log-stdout", action="store_true", help="Publish status/errors to launcher logs")
     parser.add_argument("--list-devices-json", action="store_true", help="Enumerate cameras without opening them (launcher discovery)")
     args = parser.parse_args(argv)
+    if not args.list_devices_json:
+        from .production_guard import check_production_closed
+        check_production_closed()
     if args.sdk_root:
         os.environ["MINDVISION_SDK_ROOT"] = str(args.sdk_root.expanduser().resolve())
     if args.sdk_library:

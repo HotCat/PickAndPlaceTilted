@@ -2,8 +2,9 @@
 
 The standalone preview reuses the PCB registration tool's camera window. It can
 run as a camera-only viewer, rectify frames for calibration workflows, and
-estimate a PCB's coarse image-space pose from CAD. It does not control the
-robot. Choose either SDK at launch. Device enumeration, acquisition and
+estimate a PCB's coarse image-space pose from CAD. Backtracking and production
+cycle tools request bounded robot moves through FR3 Studio; ordinary preview
+and registration evaluation do not command motion. Choose either SDK at launch. Device enumeration, acquisition and
 parameter writes run on one worker thread; the GUI never owns native camera
 buffers.
 
@@ -28,18 +29,21 @@ using it on the real robot.
 
 The preview now uses named **Production profiles / 生产配置** as the operator
 entry point. Create one profile during setup (for example `H89二代key`), attach
-the board DXF and matching intrinsic calibration, then use **Register using probe pads…** to match at least two pads
-and teach a SIFT reference from the verified overlay. Click **Save profile** to
+the board DXF and matching intrinsic calibration, then use **Select silkscreen fiducials (CPU OCR)…**
+to select the FEITIAN and revision rectangles in that same CAD, capture a frame,
+test registration and review the overlay. Both text labels are optional in default geometry-only mode;
+the detected boxes matter, not OCR spelling or recognition confidence. Click **Save profile** to
 bundle the current setup. Camera settings (exposure, gain, gamma, contrast,
 resolution, auto exposure and X/Y mirrors), CAD layer, calibration files,
-probe recipe and SIFT template are saved together. The planar camera-to-workpiece
+OCR fiducial selections and any secondary probe recipe/SIFT template are saved together. The planar camera-to-workpiece
 calibration is shared across products, selected once in the planar calibration window.
 
 In production, select the profile name. The preview validates and loads its
 camera settings and vision assets into memory, then waits with live preview
 running. **Evaluate PCB registration / 评估 PCB 配准** captures a fresh frame,
 undistorts it with the profile's OpenCV Brown-5 `K` and `D`, locates the saved
-probe pads using the SIFT pose seed plus local circle refinement, and draws the
+FEITIAN logo and the adjacent revision box through the deployed CPU PaddleOCR
+service, fits their CAD geometry, and draws the
 CAD contour and red PCB-center mark over the captured image. Results report the
 center in DXF-local millimetres and undistorted image pixels, plus the CAD `+X`
 angle (positive clockwise in image coordinates). The overlay stays visible
@@ -63,6 +67,62 @@ This parser supports the project's millimetre ASCII DXF recipe; binary DWG
 files must first be exported as DXF. Validate the overlay and repeatability at
 the intended camera height, focus, lighting, and production resolution before
 using estimates for motion.
+
+
+### First-stage silkscreen setup
+
+Both stages use **one `assets/cad` drawing, outline layer and board-local origin**.
+There is no separate second-stage or silkscreen DXF selector. For this station,
+select `/home/hotcat/Downloads/uploadPCB/H98A-PCB.dxf` in **Open PCB CAD (DXF)**,
+using `KEEPOUTLAYER` for the outline. Its two silkscreen rectangles are on layer
+`0`, handles `191` (FEITIAN) and `192` (revision). The editor shows them as R1/R2;
+the user selects the two regions and checks them against the numbered OCR boxes.
+An existing secondary pad/SIFT reference is retained on CAD selection only if
+its outline/origin and feature identities validate against the new drawing.
+
+Click **Capture + locate PCB** to calculate the center and rotation directly.
+Inspect the contour and center, then click **Save to current production profile**.
+Save enables after a successful fit; there is no separate review-checkbox gate.
+If settings change or a fit fails, Save disables and a nearby status line
+explains why. **Test coarse registration** re-evaluates the captured frame.
+Leave **Require FEITIAN text match (optional)** unchecked for harsh lighting;
+its confidence/similarity controls are disabled when geometry alone is used. The editor saves to the
+active production profile; for a new setup, use **Save as…** in the main window.
+The profile records `primary_registration`, bound to the SHA-256 of the same
+main CAD used by secondary registration. Reload validates that both selected
+rectangle handles and geometry still exist. CAD replacement invalidates taught
+motion records: review/reteach the pickup template, nozzle target, secondary
+fixture baseline and placement checkpoint. Changing only OCR hints/thresholds
+invalidates primary teaching but preserves an otherwise unchanged secondary
+baseline/checkpoint.
+
+The old first-stage **Register using probe pads** control is hidden.
+**Secondary correction reference…** retains pad selection and SIFT teaching for
+the carried PCB. First-stage capture, evaluation, backtracking and both client
+and Lua production cycles use OCR once an OCR recipe is saved. Secondary
+partial-view measurements continue using pad/SIFT refinement on the same CAD.
+OCR failure does not silently switch detectors or issue a guessed correction.
+Older profiles remain loadable, but main-window first-stage evaluation prompts
+for silkscreen teaching.
+
+The client calls the existing local service at `tcp://127.0.0.1:5555` using
+`recognize_json`, `legacy_en`, `dispatch=cpu` and angle classification. It installs
+only `pyzmq`; models remain in the deployed service. Missing, ambiguous or geometrically inconsistent pairs reject the observation.
+By default, both boxes use CAD layout/size checks even when either text is
+unreadable or low confidence. Recognition confidence measures decoded text,
+not detected box quality. All native pixels are searched, without a center ROI,
+board-coverage threshold or automatic border exclusion. The PCB may extend
+outside the FOV if both printed regions remain usable. Severely truncated or
+missing regions cannot supply a valid geometric pose. Optional strict text
+matching is stored in the profile when explicitly enabled. Recognition remains a coarse
+estimate, and does not claim 0.1-degree first-stage accuracy.
+
+On the stationary 24 December H89A camera frame (2592 × 1944, profile settings,
+undistorted), the two-box fit had 0.106 mm residual; CPU OCR took about 0.3–0.4 s.
+Synthetic ±20-degree rotations and brightness changes of this frame passed,
+with up to about 0.53 degrees yaw difference and 0.26 mm center difference from
+the transformed original estimate. These are image perturbation checks, not
+measured robot accuracy or a production lighting validation.
 
 ## Launch on this workstation / 本机启动
 
@@ -230,7 +290,8 @@ new PCB images to that appearance. Restart both Camera Preview and FR3 Studio
 after installing this version (the bridge now publishes TCP identity and fresh
 feedback timestamps).
 
-1. Save the production profile with CAD, probe recipe, SIFT and matching intrinsics.
+1. Save the production profile with the shared CAD, silkscreen OCR fiducials and matching intrinsics.
+   Retain a probe recipe and SIFT reference for secondary fixture correction.
    Open **Planar XY calibration → Load profile** once and choose your fitted
    **9 XY + 3 yaw calibration**. A successful Load or Save makes it the shared
    station calibration immediately, without another production-profile Save.
@@ -639,7 +700,134 @@ between buttons 1 and 2. Fixed carrying points are uploaded with the program;
 image-dependent targets are sent together at runtime.
 
 Use **End production → Manual mode** before jogging or final manual descent.
-Vacuum stays unchanged. Closing the cycle window or Cancel stops production;
-a reconnect and preload is required afterward. Editing the route, checkpoint,
+Vacuum stays unchanged. Closing the cycle window or cancelling an in-flight
+motion stops production; a reconnect and preload is required afterward.
+Cancellation at a verified idle vision boundary can instead exit to Manual.
+Editing the route, checkpoint,
 route speed, transport limit or controller configuration requires a new preload.
 Client sequencing remains the debug option.
+
+During secondary vision, **TCP moved since production planning; acquire again**
+now triggers one fresh-image attempt when Studio confirms that the correction
+was rejected before transfer and the owned program is still safely stationary.
+The application captures a new frame and recalculates the correction; it never
+reuses the previous target. Launcher logs identify this as **retry 1/1**.
+
+The cycle window's controller settings include **Pre-motion TCP drift tolerance
+(mm)** and **Pre-motion orientation drift tolerance (°)**. These are saved with
+the production profile and require a new preload after changing. Defaults are
+**0.10 mm / 0.15°** (previously fixed at approximately 0.05 mm / 0.10°); each can
+be adjusted from 0.05 to 0.50 in its displayed units. Existing profiles without
+these fields receive the new defaults. The launcher reports measured position
+and orientation drift alongside the limits, including accepted plans.
+
+This compares the reported pose used for image planning with fresh stationary
+feedback before sending the next move. It is different from missing a commanded
+endpoint: settling, feedback timing and actual physical movement can all produce
+a difference, and a rejection alone does not identify the cause. Increasing the
+budget can admit more image-to-motion alignment error (including positional
+error from angular changes at an offset nozzle). It does not improve mechanical
+accuracy. Fresh/stationary image checks and the final **0.10 mm / 0.15°** endpoint
+check remain unchanged. Begin with the defaults and inspect the measured drift
+before increasing them further.
+
+If this attempt fails, or primary vision fails at a verified idle boundary,
+production exits through **End production → Manual mode** automatically. Studio
+keeps its connection and reports **Manual mode restored**. The cycle stops for
+operator handling; no descent, release or further cycle motion follows the
+vision failure, and vacuum stays unchanged. Controller faults, changed session
+or calibration, uncertain command acceptance, and unverified Manual recovery
+still use the existing stop path. This recovery applies to Controller Lua
+sequencing; it does not loosen pose tolerances or change the debug sequencer.
+
+On a fresh glare-heavy 24 December frame, PaddleOCR returned `NVHE-T` for
+FEITIAN. Geometry-only matching selected that box and the revision box, giving
+PCB center **(1017.97, 1005.73) undistorted pixels**, CAD +X angle **−4.069°**,
+and a two-box fit RMS of **0.233 mm**. The measurement used the current profile's
+camera settings and intrinsics, with no robot command. This is a coarse visual
+pose, not measured placement accuracy.
+
+
+### Single destination fixture auto teaching
+
+In **PCB backtracking → Single destination auto teaching**, the two height
+buttons record only fresh, stationary TCP feedback and save it in the active
+production profile. Jog the nozzle to contact a PCB fully seated in the fixture
+and choose **Teach seated nozzle Z from current TCP**. Jog to the desired lifted
+inspection/placement checkpoint height and choose **Teach lifted checkpoint Z
+from current TCP**. These heights use the selected workpiece frame, with its
+plane/TCP/calibration identity; they do not reuse the pickup descent distance.
+The saved teaching speed defaults to 3% and is independently adjustable.
+
+Put the PCB back into the fixture. Jog to a clear full-board camera view with
+approximately the same camera-to-PCB distance as the pickup template, then click
+**Auto teach destination: align → vacuum → lift → record…**. The review shows
+actual capture Z, both taught Z values, speed, the configured vacuum output,
+confirmation/bypass and dwell. Configure those vacuum settings in the existing
+**Supervised pick/place cycle → Lua network / vacuum configuration** panel.
+Output must already be enabled; automatic teaching never enables it silently.
+End any running production session to Manual first.
+
+This action prepares/probes a dedicated bounded Lua receiver, captures one
+primary frame, and plans the existing combined 3 + 5 XY/yaw target at the
+**current** Z. Only this teaching planner omits equality with the pickup
+calibration's absolute Z. The shared mapping is not edited. The 5% image-scale
+check, exposure stationarity, camera recipe, tool/plane identity, correction
+range and full motion bounds still apply. Similar apparent scale is a useful
+check, not proof that the reused affine calibration is accurate at a new height.
+
+Studio validates all three targets before dispatch: alignment at capture Z,
+seated nozzle Z with vacuum ON after the exact stop, then checkpoint Z. The
+configured confirmation input is checked before lifting unless its explicit
+bypass is selected; the configured pickup dwell still applies. Vertical legs
+are each 0.05–100 mm, with opposite signs derived from the taught plane direction.
+The complete sequence uses exact stops and no automatic retries. At the lifted
+endpoint, a stationary partial-board secondary capture creates the baseline.
+Its measured TCP becomes the placement checkpoint, and the pair is committed
+in one atomic profile write. Failure or cancellation does not overwrite the old
+pair. A separate teaching record retains the commanded seated target (not a
+measured contact pose), initial Z and vacuum configuration for inspection.
+
+Vacuum is not released automatically on completion or cancellation. The operator
+must supervise retention and removal of the PCB. No final descent is added to
+production. **Record destination fixture baseline** and **Record current TCP as
+placement checkpoint** remain available unchanged. After automatic teaching,
+**preload the production Lua route again**: its old checkpoint and cached route
+are no longer the new taught destination, and the teaching receiver replaced
+that idle preload. Restart Camera Preview to load this feature; no controller
+firmware change is required.
+
+
+### Full cycle with seating and vacuum release
+
+The **Supervised pick/place cycle** window has a separate **Full cycle:
+1 + 2 → seat → release → retract** button. The existing **1 + 2 Run continuous
+cycle (latency test)** still stops after secondary correction, with vacuum held.
+The new action requires Controller Lua mode, enabled vacuum output, the seated
+and lifted Z records from **Single destination auto teaching**, and a placement
+checkpoint at that taught lifted Z. Their tool/plane/calibration identities are
+validated before pickup starts. Reopen the cycle window after teaching new Zs.
+
+After the normal continuous cycle and successful secondary correction, two
+exact-stop MoveL targets are sent through the same resident production program:
+
+1. Descend along workpiece Z to the saved seated nozzle Z, preserving the
+   **corrected** workpiece XY and TCP orientation. At the seated endpoint,
+   command the configured vacuum DO to `1 - active_level`.
+2. Retract along workpiece Z to the saved placement checkpoint Z, retaining that
+   corrected XY/orientation. Retraction does not wait for vacuum-held DI.
+
+These two moves use **fixture teaching speed**, not the carrying blend speed.
+Both targets and the full vertical distance (0.05–100 mm) are checked before
+GO. The configured output must release vacuum when set to the inverse ON level;
+no separate blow-off output, release sensor verification or release dwell is
+added. The final confirmation displays both Zs, output/channel/OFF value and
+speed. Physical board release is not inferred from command completion.
+
+Restart Studio and Camera Preview, then **Preload production Lua + route**.
+Only newly preloaded receivers advertise `vacuum_release`; an older preload
+cannot start this full cycle. Action 3 is an explicit release at an exact-stop
+point. Empty probes, cancellation, faults and End production never request it.
+If cancelled after release, vacuum remains off; no automatic recovery or repeat
+is attempted. The program stays active at the final lifted endpoint until
+**End production → Manual mode**, just like the existing production controls.

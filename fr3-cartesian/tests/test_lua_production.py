@@ -14,10 +14,11 @@ def point(x=1,action=0,blend=-1):
     return dict(joints=[0]*6,pose=[x,0,50,180,0,0],speed=10,blend=blend,action=action)
 
 
-def run_lua(records,expected,enabled=True):
+def run_lua(records,expected,enabled=True,cached=None,expected_blends=None):
     wire='\\n'.join(records)+'\\n'
     prelude=r'''
 local calls={}
+local blends={}
 local opens=0
 function OpenSocketConnect(id) opens=opens+1;assert(opens==1);return 1 end
 function CloseSocketConnect(id) error('No per-phase socket close') end
@@ -28,7 +29,7 @@ function SocketReceive(id,timeout,strategy)
   if not pos then error('Unexpected read') end
   local result=string.sub(wire,1,pos);wire=string.sub(wire,pos+1);return 1,result
 end
-function MoveL(...) local a={...};assert(#a==33 and a[13]==1 and a[14]==0);calls[#calls+1]='M' end
+function MoveL(...) local a={...};assert(#a==33 and a[13]==1 and a[14]==0);calls[#calls+1]='M';blends[#blends+1]=a[18] end
 function SetDO(id,level,smooth,thread) assert(id==0 and level==1);calls[#calls+1]='O' end
 function SetToolDO(...) error('Wrong output bank') end
 function WaitDI(...) calls[#calls+1]='I' end
@@ -36,10 +37,14 @@ function WaitToolDI(...) error('Wrong input bank') end
 function WaitMs(...) error('No dwell') end
 '''.replace('WIRE',wire)
     cfg=batch.settings({'vacuum':{'enabled':enabled,'ignore_confirmation':True}})
-    lua=prod.source(cfg,'token',[point()]).replace('__TOOL__','1')
+    lua=prod.source(cfg,'token',[point()] if cached is None else cached).replace('__TOOL__','1')
     # Source returns after END. Execute inside a function so assertions can
     # inspect the runtime after its normal return.
-    execute_lua(prelude+'\nlocal function receiver()\n'+lua+'\nend\nreceiver()\n'+f'assert(table.concat(calls)=="{expected}")')
+    assertions=f'assert(table.concat(calls)=="{expected}")'
+    if expected_blends is not None:
+        assertions+=f'\nassert(#blends=={len(expected_blends)})'
+        for i,value in enumerate(expected_blends,1):assertions+=f'\nassert(blends[{i}]=={value})'
+    execute_lua(prelude+'\nlocal function receiver()\n'+lua+'\nend\nreceiver()\n'+assertions)
 
 
 def dynamic(p):
@@ -99,6 +104,38 @@ def test_cached_ik_is_not_substituted_for_a_different_branch():
     cached=[point()];changed=point();changed['joints'][5]=360.
     channel.transfer_plan(7,1,[changed],cached,lambda:None)
     assert b'\nP|' in sent[0] and b'\nC|' not in sent[0]
+
+
+def test_runtime_exact_stop_reaches_lua_even_when_cached_route_blends():
+    channel=object.__new__(prod.Channel);sent=[]
+    channel.connection=SimpleNamespace(sendall=sent.append)
+    channel.expect=lambda *a:None;channel.send=lambda *a:None
+    cached=[point(blend=10)]
+    channel.transfer_plan(7,1,[point(),point(2)],cached,lambda:None)
+    records=sent[0].decode().splitlines()
+    assert records[1]=='C|1|-1'
+    run_lua(['BEGIN|7',*records,'GO|7|1','END|7'],'MM',cached=cached,expected_blends=[-1,-1])
+
+
+@pytest.mark.parametrize('outgoing_yaw,expected_blend',[(0,2.5),(1,-1)])
+def test_preload_first_corner_preserves_orientation_guard(monkeypatch,outgoing_yaw,expected_blend):
+    from fr3_cartesian import lua_transfer
+    from test_lua_cycle import fake_session
+    s,state,cfg,_=fake_session();s.sim=False
+    s.robot.robot=SimpleNamespace(SetRobotStopOnComDisc=lambda _ :0,
+                                  GetRobotStopOnComDisc=lambda _ :(0,1,500))
+    s.robot.GetSoftwareVersion=lambda :(0,'test')
+    plane=dict(name='test',points=[[0,0,0],[10,0,0],[0,10,0]],reference='robot_base')
+    route=dict(poses=[[10,0,50,0,0,0],[20,0,50,0,0,outgoing_yaw]],speed=60,limit=100)
+    captured=[]
+    def source(config,token,cached):captured.extend(copy.deepcopy(cached));return '-- test'
+    def upload(*args):raise ValueError('Offline test stops before upload')
+    monkeypatch.setattr(prod,'source',source)
+    monkeypatch.setattr(lua_transfer,'upload',upload)
+    with pytest.raises(prod.MoveRejected,match='Offline test stops before upload'):
+        prod.prepare(s,cfg,route,plane,[[-200,200]]*3)
+    assert captured[0]['blend']==expected_blend
+    assert captured[-1]['blend']==-1
 
 
 def test_recipe_identity_includes_checkpoint_speed_and_limit():
@@ -192,3 +229,169 @@ def test_sdk_owner_reuses_one_program_and_restores_manual_only_on_end(monkeypatc
         if s.production:prod.abort(s)
         for t in threads:t.join(3)
     assert not errors
+
+
+def test_resident_fault_keeps_joint_diagnostics_before_safety_exception():
+    pkg=SimpleNamespace(main_code=1,sub_code=28,jt_cur_pos=[1,2,3,4,90,114],
+                        tl_cur_pos=[370,196,177,180,0,-161],actual_qd=[0,0,0,0,0,-99],
+                        program_state=1,robot_state=2)
+    def fault(*args,**kwargs):raise ValueError('controller fault')
+    session=SimpleNamespace(production={'deadline':float('inf'),'verified':{}},
+                            robot=SimpleNamespace(_fr3_feedback_sample=(pkg,time.monotonic())),
+                            route_feedback=fault)
+    with pytest.raises(ValueError,match='controller fault'):prod.monitor(session)
+    row=session.production['_motion_trace'][-1]
+    assert row['errors']==[1,28] and row['joints'][-1]==114
+    assert session.production['_joint_speed_peaks'][-1]==99
+    pkg.jt_cur_pos[-1]=0
+    assert row['joints'][-1]==114  # snapshot owns its arrays
+    prod.sample_motion_diagnostics(session)
+    assert len(session.production['_motion_trace'])==1  # duplicate packet
+    for i in range(20):
+        session.robot._fr3_feedback_sample=(pkg,time.monotonic()+i)
+        prod.sample_motion_diagnostics(session)
+    assert len(session.production['_motion_trace'])==12
+
+
+def test_plan_log_reports_real_orientation_not_euler_wrap(capsys):
+    state=dict(tcp=[0,0,50,179.99,0,0],joints=[0,0,0,0,90,113])
+    p=point();p.update(pose=[1,0,50,-179.99,0,0],joints=[0,0,0,0,90,117])
+    original=copy.deepcopy(p)
+    prod.log_plan(2,state,[p])
+    output=capsys.readouterr().err
+    assert 'orientation=0.0200 deg' in output and 'segment=1.000 mm' in output
+    assert 'delta_joints=[0, 0, 0, 0, 0, 4]' in output
+    assert p==original
+
+
+@pytest.mark.parametrize('resident',[False,True])
+@pytest.mark.parametrize('bank,active',[(0,0),(0,1),(1,0),(1,1)])
+@pytest.mark.parametrize('seat_fails',[False,True])
+def test_release_is_after_seated_arrival_before_retract(resident,bank,active,seat_fails):
+    cfg=batch.settings({'vacuum':{'enabled':True,'output_bank':bank,'active_level':active}})
+    if resident:
+        records=['BEGIN|7','BATCH|7|1|2',dynamic(point(action=3)),dynamic(point(2)),'GO|7|1','END|7']
+        source=prod.source(cfg,'token',[]).replace('__TOOL__','1')
+    else:
+        records=[f'PLAN|7|2|1|1|{bank}|0|{active}|0|0|0|1|2000|0']
+        for i,p in enumerate([point(action=3),point(2)],1):
+            records.append('|'.join(map(str,['P',7,i,*p['joints'],*p['pose'],p['speed'],p['blend'],p['action']])))
+        records+=['GO|7']
+        source=batch.source(0,'token')
+    wire='\\n'.join(records)+'\\n'
+    prelude=r'''
+local calls={}
+local wire="WIRE"
+function OpenSocketConnect(...) return 1 end
+function CloseSocketConnect(...) return 1 end
+function SocketSend(...) return 1 end
+function SocketReceive(...)
+ local pos=string.find(wire,"\n",1,true);assert(pos)
+ local result=string.sub(wire,1,pos);wire=string.sub(wire,pos+1);return 1,result
+end
+function MoveL(...)
+ local a={...};assert(a[18]==-1);calls[#calls+1]='M'
+ if SEAT_FAIL then error('seated arrival failed') end
+end
+function SetDO(c,v,...) assert(BANK==0 and c==0 and v==OFF);calls[#calls+1]='R' end
+function SetToolDO(c,v,...) assert(BANK==1 and c==0 and v==OFF);calls[#calls+1]='R' end
+function WaitDI(...) error('Do not wait for held input after release') end
+function WaitToolDI(...) error('Do not wait for held input after release') end
+function WaitMs(...) error('No release dwell configured') end
+'''.replace('WIRE',wire).replace('BANK',str(bank)).replace('OFF',str(1-active)).replace('SEAT_FAIL','true' if seat_fails else 'false')
+    expected='M' if seat_fails else 'MRM'
+    execute_lua(prelude+'\nlocal function receiver()\n'+source+'\nend\nlocal ok,err=pcall(receiver)\n'+
+                f'assert(ok=={str(not seat_fails).lower()},tostring(err));assert(table.concat(calls)=="{expected}",tostring(err)..table.concat(calls))')
+
+
+def test_release_rejected_for_disabled_output_even_with_confirmation_bypass():
+    with pytest.raises(RuntimeError,match='Release requires enabled'):
+        run_lua(['BEGIN|7','BATCH|7|1|1',dynamic(point(action=3))],'',enabled=False)
+
+
+def test_old_resident_preload_refuses_release_before_controller_calls():
+    session=SimpleNamespace(production=dict(owner='a',id='b',step=0,waiting=True,runtime={}))
+    with pytest.raises(prod.MoveRejected,match='Preload updated'):
+        prod.phase(session,'a','b',1,[point(action=3)],point()['pose'],100)
+
+
+def test_release_point_requires_enabled_output_and_exact_stop_in_host_preflight():
+    from test_lua_cycle import fake_session
+    s,state,cfg,_=fake_session()
+    plane=dict(name='test',points=[[0,0,0],[10,0,0],[0,10,0]],reference='robot_base')
+    points=[dict(pose=[10,0,50,0,0,0],speed=3,blend=5,action=3),
+            dict(pose=[10,0,60,0,0,0],speed=3,blend=-1,action=0)]
+    with pytest.raises(ValueError,match='exact stops'):
+        batch.prepare_points(s.robot,state,points,plane,[[-200,200]]*3,cfg,100)
+    points[0]['blend']=-1
+    cfg['vacuum'].update(enabled=False,ignore_confirmation=True)
+    with pytest.raises(ValueError,match='Release requires enabled'):
+        batch.prepare_points(s.robot,state,points,plane,[[-200,200]]*3,cfg,100)
+
+
+@pytest.mark.parametrize('during_ik',[False,True])
+def test_stopped_tcp_drift_is_rejected_before_transfer_without_aborting(monkeypatch,during_ik):
+    from fr3_cartesian.messages import ProductionPlanStale
+    plane=dict(name='test',points=[[0,0,0],[10,0,0],[0,10,0]],reference='robot_base')
+    state=dict(mode=0,tcp_verified=True,user=0,tool=1,safe=True,errors=[0,0],enabled=True,
+               stopped=True,program_stopped=False,tool_offset=[0]*6,workpiece_offset=[0]*6,
+               tcp=[0,0,50,0,0,0],joints=[0]*6)
+    reads=[0];transfers=[];aborts=[]
+    def read():
+        reads[0]+=1;v=copy.deepcopy(state)
+        # Each incremental change fits .10 mm, but their sum from the capture
+        # does not. The second check must use the original capture reference.
+        if during_ik:v['tcp'][0]=.06 if reads[0]==1 else .11
+        return v
+    cfg=batch.settings({})
+    r=dict(owner='a',id='b',step=0,waiting=True,verified=state,
+           runtime=dict(config=cfg,signature=dict(plane=plane,bounds=[[-200,200]]*3),cached=[]),
+           channel=SimpleNamespace(transfer_plan=lambda *a:transfers.append(a)))
+    s=SimpleNamespace(production=r,read=read,robot=SimpleNamespace(GetInverseKinRef=lambda *a:(0,[0]*6)))
+    monkeypatch.setattr(batch,'_assert_disconnect_stop',lambda s:None)
+    monkeypatch.setattr(prod,'monitor',lambda s:copy.deepcopy(state))
+    monkeypatch.setattr(prod,'abort',lambda s:aborts.append(True))
+    expected=list(state['tcp'])
+    if not during_ik:expected[0]=.11
+    with pytest.raises(ProductionPlanStale) as exc:
+        prod.phase(s,'a','b',1,[dict(pose=[1,0,50,0,0,0],speed=3,blend=-1,action=0)],expected,100)
+    assert exc.value.message.payload()['values']['rejection_code']=='production_plan_stale'
+    assert not transfers and not aborts and r['step']==0 and r['waiting']
+
+
+def test_transfer_failure_is_not_recoverable_stale_plan(monkeypatch):
+    from fr3_cartesian.messages import ProductionPlanStale
+    state=dict(mode=0,tcp_verified=True,user=0,tool=1,safe=True,errors=[0,0],enabled=True,
+               stopped=True,program_stopped=False,tool_offset=[0]*6,workpiece_offset=[0]*6,
+               tcp=[0,0,50,0,0,0],joints=[0]*6)
+    plane=dict(name='test',points=[[0,0,0],[10,0,0],[0,10,0]],reference='robot_base')
+    aborts=[]
+    def transfer(*a):raise TimeoutError('GO may have been sent')
+    r=dict(owner='a',id='b',step=0,waiting=True,verified=state,nonce=7,
+           runtime=dict(config=batch.settings({}),signature=dict(plane=plane,bounds=[[-200,200]]*3),cached=[]),
+           channel=SimpleNamespace(transfer_plan=transfer))
+    s=SimpleNamespace(production=r,read=lambda:copy.deepcopy(state),robot=SimpleNamespace(GetInverseKinRef=lambda *a:(0,[0]*6)))
+    monkeypatch.setattr(batch,'_assert_disconnect_stop',lambda s:None)
+    monkeypatch.setattr(prod,'monitor',lambda s:copy.deepcopy(state))
+    monkeypatch.setattr(prod,'abort',lambda s:aborts.append(True))
+    with pytest.raises(TimeoutError):
+        prod.phase(s,'a','b',1,[dict(pose=[1,0,50,0,0,0],speed=3,blend=-1,action=0)],state['tcp'],100)
+    assert aborts==[True] and not r['waiting']
+
+
+@pytest.mark.parametrize('position,angle,config,accepted', [
+    (.08,.12,{},True), (.11,0.,{},False), (0.,.16,{},False),
+    (.19,.24,dict(planning_position_tolerance_mm=.20,planning_angle_tolerance_deg=.25),True),
+    (.21,0.,dict(planning_position_tolerance_mm=.20),False),
+    (.06,0.,dict(planning_position_tolerance_mm=.05),False),
+])
+def test_planning_budget_allows_small_settling_but_rejects_excess(position,angle,config,accepted,capsys):
+    expected=[0,0,50,180,0,179.98]
+    actual=[position,0,50,180,0,179.98+angle-360]
+    if accepted:
+        prod.check_planning_drift(expected,actual,batch.settings(config))
+    else:
+        with pytest.raises(prod.ProductionPlanStale):
+            prod.check_planning_drift(expected,actual,batch.settings(config))
+    log=capsys.readouterr().err
+    assert f'position={position:.4f} mm' in log and f'orientation={angle:.4f} deg' in log

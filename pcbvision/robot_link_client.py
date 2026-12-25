@@ -16,6 +16,10 @@ class MotionNotAccepted(RuntimeError):
     """
 
 
+class ProductionPlanStale(MotionNotAccepted):
+    """Explicit pre-dispatch TCP drift, eligible for one secondary re-image."""
+
+
 def descriptor_path():
     import os
     return Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'pickplace-workbench/fr3-studio-link.json'

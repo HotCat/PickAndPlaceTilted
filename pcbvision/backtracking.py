@@ -169,23 +169,32 @@ def load_context(store, name, camera_identity, camera_parameters):
     ProfileStore(**data['camera']).verify_applied(data['camera_settings'], camera_parameters,
                                                camera_identity['native_size'])
     board = load_board(paths['cad'], data['board_layer'])
-    reference = SIFTReference.load(paths['sift'], board)
-    recipe = json.loads(paths['anchors'].read_text())
-    _probe_features(board, recipe)
+    reference = SIFTReference.load(paths['sift'], board) if 'sift' in paths else None
+    recipe = json.loads(paths['anchors'].read_text()) if 'anchors' in paths else None
+    if recipe is not None:
+        _probe_features(board, recipe)
+    from .silkscreen import load_profile_recipe
+    primary = load_profile_recipe(store, name, data, board)
     # Paths can change when a bundle is copied. Bind the template to geometry,
     # exact lens parameters, camera mode and taught feature assets, not paths.
     signature = dict(planar=planar['calibration'], plane=planar['plane_signature'],
                      camera=camera_identity, K=intrinsics.camera_matrix, D=intrinsics.distortion,
                      layer=data['board_layer'], camera_settings=data['camera_settings']['settings'],
                      cad=hashlib.sha256(paths['cad'].read_bytes()).hexdigest(),
-                     sift=hashlib.sha256(paths['sift'].read_bytes()).hexdigest(),
-                     anchors=recipe.get('probe_anchors'))
+                     sift=hashlib.sha256(paths['sift'].read_bytes()).hexdigest() if 'sift' in paths else None,
+                     anchors=recipe.get('probe_anchors') if recipe else None)
     fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    secondary_fingerprint = fingerprint
+    if primary is not None:
+        fingerprint = hashlib.sha256(json.dumps(dict(base=signature, primary=primary), sort_keys=True, allow_nan=False).encode()).hexdigest()
     return dict(name=name, planar=planar, board=board, reference=reference, recipe=recipe,
+                primary_registration=primary, secondary_fingerprint=secondary_fingerprint,
                 intrinsics=intrinsics, fingerprint=fingerprint, template=data.get('backtracking'),
                 pickup_offset=data.get('pickup_offset'),
                 return_travel_limit_mm=data.get('return_travel_limit_mm', 100.),
-                secondary_vision=data.get('secondary_vision'))
+                secondary_vision=data.get('secondary_vision'),
+                fixture_auto_calibration=data.get('fixture_auto_calibration', {}),
+                cycle_settings=store._validate_pick_place_cycle(data.get('pick_place_cycle', {})))
 
 
 def robot_pose(state):
@@ -239,8 +248,9 @@ def validate_secondary_baseline(baseline, context):
     template = context.get('template') or {}
     if (not isinstance(baseline, dict) or baseline.get('schema') != 1 or
             baseline.get('workflow') != 'fixture-relative-to-tcp' or
-            baseline.get('fingerprint') != context.get('fingerprint') or
-            template.get('fingerprint') != context.get('fingerprint') or
+            baseline.get('fingerprint') != context.get('secondary_fingerprint', context.get('fingerprint')) or
+            (not context.get('primary_registration') and
+             template.get('fingerprint') != context.get('fingerprint')) or
             baseline.get('plane_signature') != context['planar'].get('plane_signature') or
             template.get('plane_signature') != context['planar'].get('plane_signature') or
             baseline.get('tool_signature') != template.get('tool_signature')):
@@ -273,7 +283,7 @@ def validate_secondary_baseline(baseline, context):
 def validate_placement_checkpoint(checkpoint, context):
     from .production_profiles import ProductionProfileStore
     checkpoint = ProductionProfileStore.validate_placement_checkpoint(checkpoint)
-    if (checkpoint['fingerprint'] != context.get('fingerprint') or
+    if (checkpoint['fingerprint'] != context.get('secondary_fingerprint', context.get('fingerprint')) or
             checkpoint['plane_signature'] != context['planar'].get('plane_signature') or
             checkpoint['tool_signature'] != (context.get('template') or {}).get('tool_signature')):
         raise ValueError('Placement checkpoint calibration, plane or TCP changed; record the checkpoint again')
@@ -287,7 +297,7 @@ def build_placement_checkpoint(context, state):
     if not state.get('controller_stopped'):
         raise ValueError('Stop the robot before recording the placement checkpoint')
     checkpoint = dict(tcp_base=finite(state['tcp'], (6,)).tolist(), plane_xyz=xyz.tolist(),
-                      fingerprint=context['fingerprint'], plane_signature=state['plane_signature'],
+                      fingerprint=context.get('secondary_fingerprint', context['fingerprint']), plane_signature=state['plane_signature'],
                       tool_signature=state['tool_signature'])
     return validate_placement_checkpoint(checkpoint, context)
 
@@ -421,8 +431,18 @@ class AlignmentRunner:
         p0, y0 = robot_pose(before); p1, y1 = robot_pose(after)
         if np.linalg.norm(p1-p0) > .05 or abs(wrapped(y1-y0)) > .1:
             raise ValueError(f'Robot moved during camera exposure; discard this frame (TCP delta {np.linalg.norm(p1-p0):.4f} mm, yaw {abs(wrapped(y1-y0)):.4f}°, feedback interval {after["feedback_time"]-before["feedback_time"]:.3f} s)')
-        result = estimate_probe_pose(frame, self.context['board'], self.context['intrinsics'],
-                                    self.context['reference'], self.context['recipe'], partial=partial)
+        # Both stages use the exact same BoardModel from assets/cad. Only the
+        # image evidence changes: full-view OCR for pickup, partial-view texture
+        # and pad refinement for the carried PCB. Never silently fall back from
+        # a failed OCR measurement to the old detector during robot motion.
+        primary = self.context.get('primary_registration')
+        if primary is not None and not partial:
+            from .silkscreen import estimate_silkscreen_pose
+            result = estimate_silkscreen_pose(
+                frame, self.context['board'], self.context['intrinsics'], primary)
+        else:
+            result = estimate_probe_pose(frame, self.context['board'], self.context['intrinsics'],
+                                        self.context['reference'], self.context['recipe'], partial=partial)
         registered_at = self.clock()
         # Registration can take longer than exposure. Recheck before reporting
         # convergence as well as before movement: a stale image must never
@@ -430,7 +450,10 @@ class AlignmentRunner:
         measured = self.state(motion, capture_height=capture_height)
         p2, y2 = robot_pose(measured)
         if np.linalg.norm(p2-p1) > .05 or abs(wrapped(y2-y1)) > .1:
-            raise ValueError('Robot moved during registration; discard this image result')
+            raise ValueError('Robot moved during registration; discard this image result '
+                             f'(TCP delta {np.linalg.norm(p2-p1):.4f} mm / 0.0500 mm, '
+                             f'yaw {abs(wrapped(y2-y1)):.4f}° / 0.1000°, '
+                             f'feedback interval {measured["feedback_time"]-after["feedback_time"]:.3f} s)')
         self.stage_report(f'{"Secondary" if partial else "Primary"} vision timing: '
                           f'capture/feedback {captured_at-started:.3f} s, '
                           f'registration {registered_at-captured_at:.3f} s, '
@@ -454,7 +477,7 @@ class AlignmentRunner:
         result, state = self.observe(partial=True, capture_height=False)
         xyz, yaw = robot_pose(state)
         baseline = dict(schema=1, workflow='fixture-relative-to-tcp', baseline_id=uuid.uuid4().hex,
-                        fingerprint=self.context['fingerprint'],
+                        fingerprint=self.context.get('secondary_fingerprint', self.context['fingerprint']),
                         plane_signature=self.planar['plane_signature'], tool_signature=self.tool,
                         center_px=np.asarray(result['center_px'], dtype=float).tolist(),
                         angle_deg=float(result['angle_deg']), matrix=np.asarray(result['matrix'], dtype=float).tolist(),
@@ -523,6 +546,7 @@ class AlignmentRunner:
                          center_error_mm=virtual['center_error_mm'],
                          angle_error_deg=virtual['angle_error_deg'],
                          xy_mm=move_xy.tolist(), yaw_deg=move_yaw,
+                         diagnostics=result.get('diagnostics') or {},
                          label='secondary fixture correction (partial-board image)'))
         if plan_only:
             return dict(target_xyz=target_xyz.tolist(), target_yaw_deg=float(target_yaw),
@@ -827,7 +851,7 @@ class AlignmentRunner:
                     raise RuntimeError(f'{exc}; STOP request failed: {stop_error}. Use the physical stop.') from exc
             raise
 
-    def align_and_apply_pickup_offset(self, offset, *, plan_only=False):
+    def align_and_apply_pickup_offset(self, offset, *, plan_only=False, capture_height=True):
         """Compose one image correction with the taught nozzle transform.
 
         The virtual aligned pose is never commanded. Its yaw rotates the taught
@@ -835,20 +859,24 @@ class AlignmentRunner:
         nozzle pose is sent; arrival is checked using robot feedback, with no
         post-move image, convergence loop, or rolling-shutter settling delay.
         """
+        # Height reuse is restricted to the explicitly reviewed fixture-teaching
+        # planner. Ordinary combined execution retains the saved-Z interlock.
+        if not capture_height and not plan_only:
+            raise ValueError('Alternate capture height requires the fixture teaching planner')
         template = self.context.get('template')
         validate_pickup_offset(offset, template)
         if offset['fingerprint'] != self.context['fingerprint']:
             raise ValueError('Teach a nozzle target for the current production calibration first')
-        state = self.state(motion=True)
+        state = self.state(motion=True, capture_height=capture_height)
         self.token, self.tool = state['token'], offset['tool_signature']
-        validate_state(state, self.planar, motion=True, tool=self.tool)
+        validate_state(state, self.planar, motion=True, tool=self.tool, capture_height=capture_height)
         if not {'single_nozzle_offset', 'motion_outcomes'}.issubset(
                 state.get('camera_motion_capabilities') or []):
             raise ValueError('Restart FR3/Cartesian Studio for single-move nozzle offsets, then reconnect')
         capture_z = float(self.planar['calibration']['calibration_z_mm'])
         if abs(offset['capture_z_mm']-capture_z) > .01:
             raise ValueError('Pickup offset vision Z differs from the current planar calibration')
-        result, captured = self.observe(motion=True)
+        result, captured = self.observe(motion=True, capture_height=capture_height)
         xyz, yaw = robot_pose(captured)
         scale = finite([result['scale_px_per_mm'], template['scale_px_per_mm']], (2,))
         if np.any(scale <= 0.) or abs(scale[0]/scale[1]-1.) > .05:
@@ -869,7 +897,7 @@ class AlignmentRunner:
         if np.linalg.norm(move_xy) > 100. or abs(move_yaw) > 20.:
             raise ValueError(f'Combined move is {np.linalg.norm(move_xy):.3f} mm XY / '
                              f'{move_yaw:+.3f}° yaw; exceeds the single-move 100 mm / ±20° limit')
-        current = self.state(motion=True)
+        current = self.state(motion=True, capture_height=capture_height)
         now_xyz, now_yaw = robot_pose(current)
         if np.linalg.norm(now_xyz-xyz) > .05 or abs(wrapped(now_yaw-yaw)) > .1:
             raise ValueError('Robot moved after capture; start the combined move again')

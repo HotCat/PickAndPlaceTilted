@@ -18,6 +18,15 @@ def settings(value):
         raise ValueError('Lua TCP port must be 1024–65535 and WebUI Socket ID 0–3')
     io = value.get('vacuum') or {}
     result = dict(host=ip, port=port, socket_id=sid, vacuum={})
+    # Image-to-dispatch consistency budget, not the arrival tolerance or an
+    # allowance for moving-camera acquisition. Both processes validate it.
+    for key, default, lo, hi in [
+            ('planning_position_tolerance_mm', .10, .05, .50),
+            ('planning_angle_tolerance_deg', .15, .05, .50)]:
+        number = float(value.get(key, default))
+        if not math.isfinite(number) or not lo <= number <= hi:
+            raise ValueError(f'{key} must be between {lo} and {hi}')
+        result[key] = number
     for key, default, lo, hi in [('output_bank', 0, 0, 1), ('output_channel', 0, 0, 15),
                                 ('active_level', 1, 0, 1), ('input_bank', 0, 0, 1),
                                 ('input_channel', 0, 0, 15), ('confirmed_level', 1, 0, 1),

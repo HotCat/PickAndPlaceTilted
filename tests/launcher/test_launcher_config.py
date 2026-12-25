@@ -75,3 +75,19 @@ def test_command_template_cannot_access_python_attributes():
     tool['command'] = ['{repo.__class__}']
     with pytest.raises(ValueError, match='placeholder'):
         launch_spec(tool)
+
+
+def test_existing_catalogue_adds_stress_app_without_changing_settings(tmp_path):
+    data=default_config(tmp_path)
+    data['tools']=[t for t in data['tools'] if t['id']!='production-stress']
+    data['tools'][1]['values']['robot_ip']='192.168.58.9'
+    original=copy.deepcopy(data['tools'])
+    path=tmp_path/'config.json'
+    path.write_text(json.dumps(data))
+    store=ConfigStore(path,tmp_path)
+    updated=store.load()
+    assert updated['tools'][:2]==original
+    entry=updated['tools'][-1]
+    assert entry['id']=='production-stress'
+    assert 'H89A' in launch_spec(entry,tmp_path)['command']
+    assert store.load()==updated

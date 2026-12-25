@@ -4,6 +4,7 @@ No ordinary jog/SDK motion may run while this owner is active. Lua waits between
 batches; Studio monitors fresh feedback and supplies idle heartbeats. Preview's
 separate lease is enforced by the GUI. Neither timeout nor failure replays GO.
 """
+from collections import deque
 import hashlib
 import json
 import math
@@ -16,7 +17,7 @@ import numpy as np
 
 from . import lua_cycle as batch
 from .geometry import rotation
-from .messages import MoveRejected
+from .messages import MoveRejected, ProductionPlanStale
 
 
 def recipe(value):
@@ -95,9 +96,10 @@ while true do
                 for k=1,12 do p[k]=num(f[k+1],-100000,100000) end
                 p[13]=num(f[14],0.01,100)
                 p[14]=num(f[15],-1,25)
-                p[15]=integer(f[16],0,2)
+                p[15]=integer(f[16],0,3)
             else error("Invalid production point") end
             if (i==count or p[15]~=0) and p[14]~=-1 then error("Endpoint/I/O must stop exactly") end
+            if p[15]==3 and not enabled then error("Release requires enabled vacuum output") end
             if p[15]~=0 and not enabled and not ignore_confirmation then error("Disabled output requires confirmation bypass") end
             points[i]=p
         end
@@ -115,6 +117,10 @@ while true do
                     if input_bank==0 then WaitDI(input_channel,confirmed_level,timeout_ms,0) else WaitToolDI(input_channel,confirmed_level,timeout_ms,0) end
                 end
                 if dwell_ms>0 then WaitMs(dwell_ms) end
+            elseif p[15]==3 then
+                -- Deliberate release at a seated exact-stop point only. The
+                -- following retract has action 0: held DI must not gate it.
+                if output_bank==0 then SetDO(output_channel,1-active_level,0,0) else SetToolDO(output_channel,1-active_level,0,0) end
             end
         end
         send("DONE|"..nonce.."|"..next_step)
@@ -154,7 +160,59 @@ def public(session):
     return dict(active=True,owner=r['owner'],id=r['id'],step=r['step'],waiting=r['waiting'],recipe_id=r['runtime']['recipe_id'])
 
 
+def sample_motion_diagnostics(session):
+    """Capture existing feedback before fault checks; never query or command RPC.
+
+    Actual joint velocity is sampled by the host, not the controller's commanded
+    velocity. A short overspeed peak may be absent, so these records locate a
+    failure but must not be used as proof that the speed limit was not exceeded.
+    """
+    r = getattr(session, 'production', None)
+    sample = getattr(session.robot, '_fr3_feedback_sample', None)
+    if not r or sample is None:
+        return
+    try:
+        pkg, received = sample
+        if received == r.get('_diagnostic_received'):
+            return
+        record = dict(feedback_time=float(received), age_s=time.monotonic()-received,
+                      errors=[int(pkg.main_code), int(pkg.sub_code)],
+                      joints=[float(x) for x in pkg.jt_cur_pos],
+                      tcp=[float(x) for x in pkg.tl_cur_pos],
+                      actual_joint_speed_deg_s=[float(x) for x in pkg.actual_qd],
+                      program_state=int(pkg.program_state), robot_state=int(pkg.robot_state))
+        if not all(math.isfinite(x) for x in [record['feedback_time'], record['age_s'],
+                   *record['joints'], *record['tcp'], *record['actual_joint_speed_deg_s']]):
+            return
+        # Copy ctypes arrays now: the SDK may replace its packet on another thread.
+        r['_diagnostic_received'] = received
+        r.setdefault('_motion_trace', deque(maxlen=12)).append(record)
+        peaks = r.setdefault('_joint_speed_peaks', [0.]*6)
+        for i, value in enumerate(record['actual_joint_speed_deg_s'][:6]):
+            if math.isfinite(value):
+                peaks[i] = max(peaks[i], abs(value))
+    except (AttributeError, TypeError, ValueError):
+        # Diagnostics cannot turn missing optional packet fields into a motion
+        # failure or prevent the normal safety check/abort from running.
+        return
+
+
+def log_plan(step, state, planned):
+    previous, joints = state['tcp'], state['joints']
+    print(f'Production phase {step} start: tcp={previous}, joints={joints}', file=sys.stderr, flush=True)
+    for index, p in enumerate(planned, 1):
+        delta = np.asarray(p['joints'])-joints
+        relative = rotation(previous[3:]).T @ rotation(p['pose'][3:])
+        angle = math.degrees(math.acos(float(np.clip((np.trace(relative)-1.)/2., -1., 1.))))
+        print(f'Production phase {step} point {index}: speed={p["speed"]:.1f}%, '
+              f'blend={p["blend"]:.3f} mm, segment={math.dist(previous[:3],p["pose"][:3]):.3f} mm, '
+              f'orientation={angle:.4f} deg, delta_joints={delta.tolist()}, '
+              f'tcp={p["pose"]}, joints={p["joints"]}', file=sys.stderr, flush=True)
+        previous, joints = p['pose'], p['joints']
+
+
 def monitor(session):
+    sample_motion_diagnostics(session)
     r=session.production
     if time.monotonic()>r['deadline']:
         raise ValueError('Production command exceeded its execution deadline')
@@ -183,6 +241,14 @@ def abort(session):
     from .worker import check
     r=getattr(session,'production',None)
     if not r:return
+    sample_motion_diagnostics(session)
+    try:
+        if r.get('_motion_trace'):
+            print('Production pre-abort motion diagnostics: '+json.dumps(dict(
+                sampled_peak_actual_joint_speed_deg_s=r.get('_joint_speed_peaks'),
+                recent_feedback=list(r['_motion_trace'])), allow_nan=False), file=sys.stderr, flush=True)
+    except (TypeError, ValueError, OSError):
+        pass  # Logging must never prevent the existing stop/Manual cleanup.
     try:
         pkg=session.robot.robot_state_pkg
         print('Production abort feedback: '+str({k:getattr(pkg,k,None) for k in
@@ -228,8 +294,10 @@ def prepare(session, config, route, plane, bounds):
             for i,p in enumerate(route['poses'])]
     cached=batch.prepare_points(session.robot,seed,points,plane,bounds,cfg,route['limit'])
     # First cached corner has no fixed incoming segment. Bound only its outgoing
-    # segment here; runtime preflight clamps against the actual incoming length.
-    if len(cached)>1:cached[0]['blend']=min(10.,math.dist(cached[0]['pose'][:3],cached[1]['pose'][:3])*.25)
+    # segment here; runtime preflight clamps against the actual incoming length
+    # and orientation. Never undo an exact stop chosen for outgoing rotation.
+    if len(cached)>1 and cached[0]['blend']>=0:
+        cached[0]['blend']=min(10.,math.dist(cached[0]['pose'][:3],cached[1]['pose'][:3])*.25)
     signature=dict(route=route,plane=plane,bounds=bounds,tool=state['tool'],tool_offset=state['tool_offset'])
     token=secrets.token_hex(16);name='production_'+token[:12]+'.lua'
     execution_attempted=False
@@ -242,7 +310,7 @@ def prepare(session, config, route, plane, bounds):
             path.write_text(source(cfg,token,cached).replace('__TOOL__',str(int(state['tool']))))
             upload(session.robot,path)
         runtime=dict(config=cfg,token=token,path='/fruser/'+name,versions=list(versions[1:]),
-                     verified=False,protocol=3,cached=cached,signature=signature,recipe_id=identity(route))
+                     verified=False,protocol=3,cached=cached,signature=signature,recipe_id=identity(route),vacuum_release=True)
         session.lua_runtime=runtime
         # Exact production receiver, zero-point batch: no action/I/O can run.
         execution_attempted=True
@@ -302,11 +370,26 @@ def begin(session,config,route,plane,bounds,owner,probe=False):
     except Exception:abort(session);raise
 
 
+def check_planning_drift(expected, actual, config, *, during_ik=False):
+    """Use one image-relative budget across dispatch and IK, never two allowances."""
+    distance = math.dist(expected[:3], actual[:3])
+    relative = rotation(expected[3:]).T @ rotation(actual[3:])
+    angle = math.degrees(math.acos(float(np.clip((np.trace(relative)-1.)/2., -1., 1.))))
+    detail = (f"position={distance:.4f} mm / {config['planning_position_tolerance_mm']:.2f} mm, "
+              f"orientation={angle:.4f} deg / {config['planning_angle_tolerance_deg']:.2f} deg")
+    print('Production pre-motion TCP drift'+(' after IK: ' if during_ik else ': ')+detail, file=sys.stderr, flush=True)
+    if distance > config['planning_position_tolerance_mm'] or angle > config['planning_angle_tolerance_deg']:
+        reason = 'TCP moved during production preflight' if during_ik else 'TCP moved since production planning'
+        raise ProductionPlanStale(reason+'; acquire again ('+detail+')')
+
+
 def phase(session,owner,production_id,step,points,expected_tcp,segment_limit_mm):
     from .geometry import vector
     r=getattr(session,'production',None)
     if not r or owner!=r['owner'] or production_id!=r['id'] or step!=r['step']+1 or not r['waiting']:
         raise MoveRejected('Production phase identity/sequence mismatch')
+    if any(p.get('action') == 3 for p in points) and not r['runtime'].get('vacuum_release'):
+        raise MoveRejected('Preload updated production Lua before vacuum release')
     try:
         batch._assert_disconnect_stop(session)
         monitor(session)
@@ -318,9 +401,8 @@ def phase(session,owner,production_id,step,points,expected_tcp,segment_limit_mm)
             raise ValueError('Production tool/frame/safety changed')
         if not state['stopped']:raise ValueError('Production TCP is not stationary')
         expected=vector(expected_tcp,6)
-        if math.dist(expected[:3],state['tcp'][:3])>.05 or float(np.linalg.norm(rotation(expected[3:])-rotation(state['tcp'][3:])))>.0025:
-            raise ValueError('TCP moved since production planning; acquire again')
-        signature=r['runtime']['signature'];cfg=r['runtime']['config']
+        signature=r['runtime']['signature'];cfg=batch.settings(r['runtime']['config'])
+        check_planning_drift(expected, state['tcp'], cfg)
         planned=batch.prepare_points(session.robot,state,points,signature['plane'],signature['bounds'],cfg,segment_limit_mm)
         # The chain starts at live joints even for cached points. This resolves
         # branch ambiguity before GO. Cache references require the same IK;
@@ -333,16 +415,32 @@ def phase(session,owner,production_id,step,points,expected_tcp,segment_limit_mm)
                 not np.allclose(live['tool_offset'],state['tool_offset'],atol=.001,rtol=0) or
                 not np.allclose(live['workpiece_offset'],state['workpiece_offset'],atol=.001,rtol=0)):
             raise ValueError('Production frame/safety changed during IK preflight')
-        if (math.dist(live['tcp'][:3],state['tcp'][:3])>.05 or
-                np.linalg.norm(rotation(live['tcp'][3:])-rotation(state['tcp'][3:]))>.0025):
-            raise ValueError('TCP moved during production preflight')
+        # Compare with the original captured pose, not the first preflight read:
+        # otherwise two individually allowed changes could exceed the budget.
+        check_planning_drift(expected, live['tcp'], cfg, during_ik=True)
+        log_plan(step, state, planned)
+        r['_motion_trace'] = deque(maxlen=12)
+        r['_joint_speed_peaks'] = [0.]*6
+        r.pop('_diagnostic_received', None)
         r['waiting']=False;r['deadline']=time.monotonic()+150.
         started=time.monotonic()
         r['channel'].transfer_plan(r['nonce'],step,planned,r['runtime']['cached'],lambda:monitor(session))
         result=stationary(session,planned[-1]['pose'],time.monotonic())
         r['step']=step;r['waiting']=True;r['deadline']=float('inf')
+        print(f'Production phase {step} sampled peak actual joint speeds (deg/s): {r.get("_joint_speed_peaks")}', file=sys.stderr, flush=True)
         print(f'Production phase {step}: {len(planned)} points completed in {time.monotonic()-started:.3f} s; Lua remains running',file=sys.stderr,flush=True)
         return dict(result,production=public(session),lua_runtime=batch.public_runtime(session))
+    except ProductionPlanStale:
+        # No BATCH/GO was sent, and the phase counter/idle ownership is intact.
+        # Re-verify live safety/stop before publishing the recoverable refusal.
+        try:
+            feedback = monitor(session)
+            if not feedback['stopped'] or not r['waiting']:
+                raise ValueError('Production is not stationary after stale-plan rejection')
+        except Exception:
+            abort(session)
+            raise
+        raise
     except Exception:abort(session);raise
 
 

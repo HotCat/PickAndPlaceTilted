@@ -217,6 +217,49 @@ def test_disconnect_stop_must_be_verified():
         with pytest.raises(ValueError):lua._assert_disconnect_stop(s)
 
 
+def test_new_carrying_route_stops_rotation_corners_but_blends_middle(capsys):
+    # Replay the taught poses from the 25 December 01:51 failure. This checks
+    # dispatch policy, not the controller's dynamics (IK is mocked offline).
+    s,state,cfg,_=fake_session()
+    state['tcp']=[304.33005,333.67722,146.42756,179.98717,-.014897,-163.38475]
+    poses=[
+        [304.3331491,333.6760862,150.9075509,179.9871674,-.0148966,-163.3851929],
+        [320.6617,319.2127,173.5892,179.9888,-.0142,-171.0349],
+        [327.3975,266.5396,182.4111,179.9845,-.0093,-171.0352],
+        [351.0288,199.5823,182.6069,179.9961,-.0231,-171.0347],
+        [350.3508371,179.9294652,178.6087410,179.9707489,.00892639,-160.4950256],
+    ]
+    points=[dict(pose=p,speed=33 if i==0 else 60,blend=-1 if i in (0,4) else 10,
+                 action=2 if i==0 else 0) for i,p in enumerate(poses)]
+    original=copy.deepcopy(points)
+    plane=dict(name='test',points=[[0,0,0],[10,0,0],[0,10,0]],reference='robot_base')
+    planned=lua.prepare_points(s.robot,state,points,plane,[[-500,500]]*3,cfg,100)
+    assert [p['blend'] for p in planned]==[-1,-1,10,-1,-1]
+    assert points==original
+    for before,after in zip(points,planned):
+        for key in ('pose','speed','action'):assert before[key]==after[key]
+    log=capsys.readouterr().err
+    assert 'point 2 uses exact stop' in log and 'point 4 uses exact stop' in log
+
+
+@pytest.mark.parametrize('orientations,expected', [
+    ([0,1,1],-1),  # image-dependent incoming rotation
+    ([0,0,1],-1),  # outgoing rotation into endpoint
+    ([179.99,-179.99,179.99],2.5),  # Euler seam, only 0.02 deg physically
+    ([0,.14,.28],2.5),  # each adjacent rotation is below the noise threshold
+    ([0,.16,.16],-1),
+])
+def test_blend_guard_uses_both_segment_rotations(orientations,expected):
+    s,state,cfg,_=fake_session()
+    state['tcp'][3]=orientations[0]
+    points=[dict(pose=[10*i,0,50,angle,0,0],speed=9,blend=10 if i==1 else -1)
+            for i,angle in enumerate(orientations[1:],1)]
+    plane=dict(name='test',points=[[0,0,0],[10,0,0],[0,10,0]],reference='robot_base')
+    planned=lua.prepare_points(s.robot,state,points,plane,[[-200,200]]*3,cfg,100)
+    assert planned[0]['blend']==expected
+    assert planned[-1]['blend']==-1
+
+
 def test_disconnect_stop_get_uses_official_sdk_array_argument():
     calls=[]
     def get(params):

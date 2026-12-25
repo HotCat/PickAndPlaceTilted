@@ -443,8 +443,8 @@ logical 1, but outputs remain **disabled** until explicitly configured.
 
 **Ignore vacuum confirmation input** skips WaitDI/WaitToolDI only. It does not
 skip vacuum output, create a dwell, or prove retention. With it unchecked, timeout
-stops the Lua program; it never silently continues. The app does not program
-vacuum release or change controller reset-on-stop/power-on I/O behavior. The
+stops the Lua program; it never silently continues. Only the separate Full cycle action programs vacuum release at the seated
+endpoint. The app does not change controller reset-on-stop/power-on I/O behavior. The
 engineer must verify retention during normal stop, fault, emergency stop and
 power loss. Power off before wiring; leave safety terminals/jumpers untouched.
 
@@ -490,3 +490,142 @@ The axis-6 warning is not dismissed or proven to be a firmware bug. Its cause
 requires time-correlated controller telemetry from a supervised run. No motion
 or output command was issued during this investigation; profile speeds, vacuum
 settings and controller limits were preserved.
+
+
+### 25 December: J6 alarm on approach to the placement checkpoint
+
+Read-only RPC inspection of this controller returned configured J6 soft limits
+**−175° / +175°**. The reported 114.159° position has 60.841° of positive margin;
+this is not evidence of an angular-position-limit event. The user reports
+`轴6关节空间内指令速度超限` (axis 6 commanded joint-space speed exceeded).
+The 01:12:08, 01:14:21, 01:20:49 and 01:26:44 Studio logs record controller
+fault `(1, 28)` before application shutdown. No independent code-to-alarm table
+was used to interpret that pair; the axis/speed wording comes from the WebUI.
+The later application disconnect is therefore not evidence that a camera or
+RPC delay initiated these controller faults.
+
+The fixed route inspected before the later waypoint reteaching, at 60% MoveL speed, had J6 solutions
+128.573°, 120.476°, 113.151°, and 117.172° (placement checkpoint). A read-only
+21-point IK sampling of each straight segment with shortest-orientation
+interpolation found no branch jump: J5 remains approximately 90.013–90.019°.
+This does not indicate the usual J5≈0°/180° wrist singularity. It does **not**
+validate the controller's blended path or its dynamic speed/acceleration plan.
+J6 reverses direction at the last blended waypoint. The remaining segment is
+38.210 mm with 3.827° TCP orientation change. RX crosses +179.994° to −179.989°;
+that numerical seam is not a physical 360° rotation. Sampling correct rotation
+interpolation produced a continuous J6 path, but does not establish what the
+controller's blending implementation did during a fault.
+
+J6 is the final wrist axis, not an independent base/workpiece TCP yaw actuator.
+Even on the preceding 60.155 mm segment with only 0.0056° TCP orientation
+change, J6 changes −7.325° to compensate for arm/base motion. MoveL's percentage
+controls Cartesian motion, not a per-joint percentage cap. The generated Lua
+currently uses the manual's percentage mode and acceleration override `oacc=100`;
+changing the speed slider does not independently lower that override. No
+speed, acceleration, blend, pose, firmware or joint-limit setting was changed
+as part of this diagnosis. The exact cause of the instantaneous commanded-speed
+peak remains unproven; blending/orientation handling needs controller evidence.
+
+Persistent production previously omitted the older batch path's detailed speed
+logging. It now logs each resolved TCP/joint target, joint deltas, geometric
+orientation change, blend radius, and segment distance before GO. The existing
+host feedback monitor retains the last twelve distinct packets and per-phase
+peak **actual** joint speeds, and dumps them before abort commands. It uses
+already received feedback, makes no extra RPC calls, adds no motion waits, and
+never retries motion. These are host-sampled actual speeds; a controller's
+commanded-speed spike can be shorter than the sampling interval and absent in
+these records. Restart Studio to load this diagnostic change. A further
+supervised test should start at reduced speed; exact-stop versus blend and
+constant-orientation comparisons should be reviewed separately, not silently
+substituted in the production route.
+
+### 25 December follow-up: first carrying corner and orientation blend guard
+
+The newly taught route and detailed traces narrow the location down: the
+01:46:21 and 01:51:02 faults occurred at TCP positions approximately
+`[321.633,311.116,174.893]` and `[321.779,311.281,174.883]` mm, respectively,
+at the **first carrying blend**, before the placement checkpoint. Controller
+errors `(1,28)` were already present before application abort. Both runs were
+leaving a 7.65–10.13° orientation-changing segment for a nearly constant
+orientation segment. J6 reversed direction there: in the latter run its planned
+deltas were +4.858° then −4.754°. J5 remained near 90°, and the new route had no
+RX ±180° target seam. The sampled peak actual J6 speeds were 21.45°/s and
+16.12°/s; approximately 100 ms host sampling cannot exclude a brief commanded
+speed spike. These observations implicate the blend but do not establish a
+controller firmware defect or a complete dynamics diagnosis.
+
+Lua preflight now applies a conservative compatibility policy: at a requested
+blended corner, if **either adjacent segment** changes physical TCP orientation
+by more than 0.15°, that corner becomes an exact stop (`blend=-1`). The 0.15°
+threshold uses the existing endpoint angular tolerance to ignore small teaching
+noise; it is not a calculated joint-speed bound. Rotation matrices handle Euler
+wrapping correctly. Translation-only corners retain their distance-clamped
+blend. Existing exact stops, taught poses, speeds and vacuum actions are retained.
+On the newly taught route, the first and third carrying corners become exact
+stops and the middle corner remains blended. Expect brief deliberate stops at
+the affected corners; this workaround sacrifices some continuity to isolate the
+observed failure. It does not guarantee that every unblended MoveL is dynamically
+feasible, and translation-only blends can still require wrist compensation.
+
+The same policy applies to batch and resident Lua preflight. Preloading cannot
+override an orientation-based exact stop, and each phase checks the actual
+image-dependent incoming pose again. A cached route entry may be reduced to an
+exact stop over the existing `C|index|blend` protocol. Launcher logs identify
+each change with `Lua blend guard: point ... uses exact stop` and the two segment
+angles. No additional RPC, delay, automatic retry, or controller-limit change
+is introduced. The client sequencing debug path is unchanged.
+
+Restart Studio and Camera Preview, reconnect/verify TCP, then preload the Lua
+program again before a supervised reduced-speed test. Offline regressions replay
+the failing taught poses, check Euler wrapping and unchanged I/O actions, and
+execute the generated Lua with mocked MoveL to verify that a cached blend really
+becomes `-1`. No hardware motion or vacuum output was commanded while developing
+this workaround; hardware success remains to be verified.
+
+
+### Explicit full-cycle placement action
+
+Newly uploaded receivers publish `vacuum_release=true`. Point action 3 means
+release **after** its blocking exact-stop MoveL, using the inverse configured
+vacuum ON level on the same control-box/tool output. Host preflight and Lua both
+reject release with output disabled or a blended contact point. The next
+vertical retract uses action 0, so vacuum-held DI is not checked after release.
+Normal pickup action 1 and held-check action 2 are unchanged. Both batch and
+resident implementations support action 3, but the camera Full cycle UI uses
+the resident program and rejects old preloads before beginning pickup. No
+release is added to the old 1+2 action or to abort/Manual cleanup.
+
+### Recoverable vision planning refusals
+
+The resident phase API distinguishes stopped TCP drift **before BATCH/GO** from
+an accepted or uncertain motion failure. It publishes a `rejected` outcome with
+`rejection_code=production_plan_stale` and the matching command ID only after
+rechecking stationary, safe feedback. The production owner, phase counter and
+idle state remain unchanged; Studio retains Cartesian authorization. Both the
+initial expected-pose check and the post-IK pose check use this path.
+
+The profile's `planning_position_tolerance_mm` (default 0.10) and
+`planning_angle_tolerance_deg` (default 0.15) control this check in both Preview
+and the Studio worker. Each is finite and bounded to 0.05–0.50; preload pins the
+reviewed settings. Both worker checks compare to the **original image/planning
+pose**, so drift before and during IK cannot each consume a separate allowance.
+Orientation difference uses rotation matrices and a physical angle, including
+Euler wraparound. Logs report measured drift and configured limits at each
+check. These fields do not change acquisition-stationarity, endpoint, travel,
+speed, collision or controller-safety checks.
+
+Camera Preview permits one secondary-vision retry only for that typed refusal
+or its equivalent local pre-dispatch pose check. The whole capture and planning
+operation runs again. Identity, permissions, image-stationarity checks, correction
+bounds and endpoint tolerances still apply. Text resembling the error does not
+authorize a retry, and neither a failed GO nor a timeout is replayed.
+
+Primary vision errors, an exhausted secondary retry, or failed retry acquisition
+at an owned safe idle boundary use the existing END/ENDED handshake and verified
+Manual transition. Session, tool, plane, fresh stopped feedback and removal of
+production ownership must all match before reporting recovery. Vacuum is left
+unchanged and no later placement/release phase runs. If any of those checks fail,
+the normal STOP fallback remains. Offline tests cover fresh-target recomputation,
+retry exhaustion, primary detection failure, refusal metadata, failed/uncertain
+dispatch, identity changes and failed Manual confirmation; no hardware motion or
+vacuum output is used by these tests.

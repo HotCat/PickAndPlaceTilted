@@ -598,5 +598,7 @@
   "Robot feedback stream is stale during blended transport": "平滑运输过程中机器人反馈流已过期",
   "Robot feedback stream unavailable during blended transport": "平滑运输过程中机器人反馈流不可用",
   "Transport segment travel limit must be between 1 and 1000 mm": "运输单段行程上限必须介于 1 和 1000 mm 之间",
-  "Production feedback timed out. Motion disabled; reconnect required.": "生产程序反馈超时。运动已禁用，请重新连接。"
+  "Production feedback timed out. Motion disabled; reconnect required.": "生产程序反馈超时。运动已禁用，请重新连接。",
+  "Preload updated production Lua before vacuum release": "释放真空前，请预加载更新后的生产 Lua 程序",
+  "Production plan not sent: {reason}. Waiting for a fresh image or Manual exit; connection remains open.": "生产计划未发送：{reason}。等待重新采图或退出至手动模式；连接保持打开。"
 }

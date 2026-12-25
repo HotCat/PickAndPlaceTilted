@@ -4,6 +4,10 @@ import math
 import numpy as np
 from .messages import OperatorValueError
 
+# Shared by Studio's controls, persisted step validation and worker preflight.
+# A camera correction is bounded by total XYZ distance, not each component.
+WORKPIECE_LINEAR_MAX_MM = 30.
+
 
 def vector(value, size):
     a = np.asarray(value, dtype=float)
@@ -202,8 +206,8 @@ def checked_target(plane, current_base, target, orientation, bounds, max_distanc
         # Camera alignment permits XY and yaw in one pose, never a Z change.
         # Retain the fixed-position check for ordinary manual rotation jogs.
         # A reviewed taught nozzle offset is a single XY/yaw MoveL, whereas
-        # image-error corrections remain capped at 10 mm / 10 degrees.
-        max_distance = min(max_distance, 100. if reviewed_pose else 10.)
+        # image-error corrections remain capped at 30 mm / 10 degrees.
+        max_distance = min(max_distance, 100. if reviewed_pose else WORKPIECE_LINEAR_MAX_MM)
         current_z = plane.from_base(current[:3])[2]
         # The target was built from the GUI's captured pose; the worker reads
         # fresh feedback again before dispatch. Do not demand micrometre-level

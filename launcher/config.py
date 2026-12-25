@@ -153,6 +153,12 @@ class ConfigStore:
             validate_config(data)
             self.digest = hashlib.sha256(raw).hexdigest()
             self.data = data
+            # Add the integrated stress-test tool to existing installations,
+            # preserving every camera/Studio value and custom extension.
+            if not any(t['id'] == 'production-stress' for t in data['tools']):
+                data['tools'].append(next(t for t in default_config(self.repository)['tools']
+                                          if t['id'] == 'production-stress'))
+                self.save(data)
         else:
             self.data = default_config(self.repository)
             self.save(self.data)

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QIODevice, QSaveFile
 
-from .geometry import Plane, calibrate_pivot, vector
+from .geometry import Plane, calibrate_pivot, vector, WORKPIECE_LINEAR_MAX_MM
 from .messages import OperatorValueError
 from .tasks import validate_array, validate_poses, validate_routes
 
@@ -125,7 +125,7 @@ def decode_calibration(data):
         workpiece_slot=integer(data.get('workpiece_slot', 1), 1, 14),
         plane_draft=dict(name=name, points=points, reference=reference(draft.get('reference', legacy_reference))), selected_plane=selected,
         xyz=dict(targets=targets, coordinate_frame=coordinate_frame,
-                 step=bounded(xyz.get('step', 1), .1, 10),
+                 step=bounded(xyz.get('step', 1), .1, WORKPIECE_LINEAR_MAX_MM),
                  # Older sessions allowed fractional speeds below 3%; retain
                  # those files but migrate the new workpiece control to 3%.
                  speed=max(3., bounded(xyz.get('speed', 3), .5, 100)), hold=hold,

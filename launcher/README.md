@@ -175,6 +175,15 @@ and populates the selector. This extension point can serve future SDK backends.
 
 ## Architecture and verification
 
+The **PCB Production Stress Test / PCB 连续循环测试** entry combines the camera
+and Studio motion owner in one application. Close both calibration apps first.
+Unlike standalone Studio, launching this tool automatically connects, verifies/
+applies the saved TCP, aligns to the profile plane and returns to the initial
+vision pose. It defaults to H89A and reads the existing Studio connection/session
+settings. Its Full cycle button runs placement and return-home under one resident
+Lua program. See the [stress-test guide](../docs/production-stress.md). Existing
+launcher configurations receive this entry on reload without changing tool values.
+
 - `config.py`: schema, validation, safe argv expansion, atomic persistence.
 - `processes.py`: Linux instance locks, detached supervisor, run-scoped close
   requests, rotating log capture, exit records.

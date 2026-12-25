@@ -12,6 +12,7 @@ configuration, source paths and adding tools through JSON.
 | Component | Entry point | Guide |
 | --- | --- | --- |
 | Tool launcher / 工具启动器 | `./launch-workbench.sh` or desktop shortcut | [English / 简体中文](launcher/README.md) |
+| Integrated PCB production stress test / PCB 连续循环测试 | `./production-stress.sh` · **automatic startup motion** | [Shared profiles, full cycle, home return and recovery](docs/production-stress.md) |
 | MindVision / Hikvision aiming preview / 工业相机瞄准预览 | `./preview-camera.sh` (MindVision) or `./preview-camera.sh --backend hikvision` | [Launch, SDK setup and aiming notes / 启动说明](docs/camera-preview.md) |
 | Camera intrinsics / 相机内参标定 | Camera preview → **Intrinsic calibration / 相机内参标定** | [Chessboard capture and calibration / 棋盘采集与标定](docs/camera-intrinsics.md) |
 | Tilted-camera rectification / 倾斜相机校正 | `python app.py` | Camera calibration and settings are available in the application. |

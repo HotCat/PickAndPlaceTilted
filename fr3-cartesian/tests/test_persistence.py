@@ -54,6 +54,14 @@ def test_xyz_coordinate_frame_setting_is_validated_and_restored(document):
         decode_calibration(document)
 
 
+def test_workpiece_thirty_mm_step_round_trips_and_rejects_larger_value(document):
+    document['xyz']['step'] = 30.
+    assert decode_calibration(document)['xyz']['step'] == 30.
+    document['xyz']['step'] = 30.01
+    with pytest.raises(ValueError, match='Invalid saved calibration setting'):
+        decode_calibration(document)
+
+
 def test_legacy_workpiece_speed_below_new_minimum_is_migrated_to_three_percent(document):
     document['xyz']['speed'] = .5
     assert decode_calibration(document)['xyz']['speed'] == 3

@@ -253,6 +253,9 @@ class PickPlaceCycleWindow(QDialog):
         self.start_combined.setToolTip('Runs both stages without the manual PCB-held pause. Lua mode uses the configured vacuum output, confirmation and dwell; client debug mode requires external retention. Stops after secondary correction; final descent remains manual. Total time excludes the initial confirmation dialog.')
         self.start_combined.clicked.connect(self.run_combined)
         outer.addWidget(self.start_combined)
+        self.start_full = QPushButton('Full cycle: 1 + 2 → seat → release → retract / 完整循环：放置、释放并抬升')
+        self.start_full.clicked.connect(self.run_full)
+        outer.addWidget(self.start_full)
         self.end_production = QPushButton('End production → Manual mode / 结束生产并返回手动模式')
         self.end_production.clicked.connect(self.finish_production)
         outer.addWidget(self.end_production)
@@ -388,6 +391,9 @@ class PickPlaceCycleWindow(QDialog):
         self.controller.preload.setEnabled(editable and bool(self.context))
         self.start_pickup.setEnabled(available and calibrated and self.review.isChecked() and idle and not self.pickup_ready)
         self.start_combined.setEnabled(self.start_pickup.isEnabled())
+        full_reason = self.full_cycle_block_reason()
+        self.start_full.setEnabled(self.start_combined.isEnabled() and full_reason is None)
+        self.start_full.setToolTip(full_reason or 'Includes final descent to taught fixture Z, vacuum OFF, and vertical retract at corrected XY/yaw. Uses fixture teaching speed. No automatic repeat.')
         self.continue_transport.setEnabled(available and self.pickup_ready and self.review.isChecked() and idle)
         self.capture_descent.setEnabled(editable and bool(self.context and self.context.get('template')))
         self.capture_checkpoint.setEnabled(editable and bool(self.context and self.context.get('template')))
@@ -395,6 +401,18 @@ class PickPlaceCycleWindow(QDialog):
         self.remove_route.setEnabled(editable and self.routes.currentRow() >= 0)
         for widget in (self.descent, self.speed, self.segment_limit, self.routes, self.review):
             widget.setEnabled(editable)
+
+    def full_cycle_block_reason(self):
+        try:
+            if self.controller.mode.currentData() != 'lua':
+                return 'Full placement requires Controller Lua mode with configured vacuum output.'
+            from .controller_cycle import placement_settings
+            placement_settings(self.context or {}, self.controller.config(), self.placement_checkpoint)
+            if not ((self._lua_status or {}).get('lua_runtime') or {}).get('vacuum_release'):
+                return 'Preload updated production Lua + route for vacuum release.'
+            return None
+        except (ValueError, KeyError, TypeError) as exc:
+            return str(exc)
 
     def save_settings(self, *_args):
         name = self._profile_name()
@@ -594,6 +612,36 @@ class PickPlaceCycleWindow(QDialog):
         except Exception as exc:
             QMessageBox.warning(self, 'Continuous cycle cannot start', str(exc))
 
+    def run_full(self):
+        if self.job is not None or self.pickup_ready or not self.review.isChecked():
+            return
+        try:
+            context, settings = self._get_context()
+            if settings.get('execution_mode') != 'lua':
+                raise ValueError('Full placement requires Controller Lua sequencing')
+            from .controller_cycle import placement_settings
+            placement = placement_settings(context, settings['lua'], settings['placement_checkpoint'])
+            if not ((self._lua_status or {}).get('lua_runtime') or {}).get('vacuum_release'):
+                raise ValueError('Preload updated production Lua + route for vacuum release')
+            io = settings['lua']['vacuum']
+            prompt = ('Run the continuous pickup/transport/secondary correction, then complete placement?\n\n'
+                      f"Descend to seated workpiece Z {placement['seated_z_mm']:.3f} mm.\n"
+                      f"Release {'control box' if io['output_bank']==0 else 'tool'} DO {io['output_channel']} "
+                      f"with logical value {1-io['active_level']}.\n"
+                      f"Retract vertically to checkpoint Z {placement['checkpoint_z_mm']:.3f} mm.\n"
+                      f"Placement/retraction speed: {placement['speed_percent']:g}%.\n\n"
+                      'Corrected XY/yaw is preserved. Verify the fixture is empty and both vertical paths are clear. '
+                      'Release is the inverse of the configured vacuum ON level; no separate blow-off output, '
+                      'release sensor check or release dwell is added. Vacuum OFF is commanded only after seated arrival. '
+                      'There is no automatic repeat. Cancellation does not change the output.\n\n'
+                      '完整循环包含最终下降、关闭真空和抬升。请确认夹具为空、放置高度与路径正确。')
+            if QMessageBox.question(self, 'Review full placement cycle / 确认完整放置循环', prompt,
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            self._start_job(context, 'full', settings)
+        except Exception as exc:
+            QMessageBox.warning(self, 'Full placement cannot start', str(exc))
+
     def finish_production(self):
         if self.job is not None:return
         settings=self.camera._production_store().pick_place_cycle_settings(self._profile_name())
@@ -607,7 +655,7 @@ class PickPlaceCycleWindow(QDialog):
         if settings.get('execution_mode')=='lua' and self.production_lease is None:
             from .resident_cycle import ProductionLease
             self.production_lease=ProductionLease(self.production_owner)
-        if mode in ('transport', 'combined'):
+        if mode in ('transport', 'combined', 'full'):
             # Once ascent starts, a failed or cancelled route must not be
             # restartable as though the robot were still at pickup touch Z.
             self.pickup_ready = False
@@ -631,7 +679,7 @@ class PickPlaceCycleWindow(QDialog):
         self.add_route.setEnabled(False)
         self.remove_route.setEnabled(False)
         self.cancel.setEnabled(True)
-        description = ('Upload → empty no-motion/no-I/O compatibility probe → Manual mode' if mode == 'preload' else 'Pickup → vacuum handling → ascent → transport → secondary correction (continuous latency test)…'
+        description = ('Pickup → transport → secondary correction → seat → release → retract…' if mode == 'full' else 'Upload → empty no-motion/no-I/O compatibility probe → Manual mode' if mode == 'preload' else 'Pickup → vacuum handling → ascent → transport → secondary correction (continuous latency test)…'
                        if mode == 'combined' else 'TCP alignment → vision pose → pickup alignment → relative descent…'
                        if mode == 'pickup' else 'Relative ascent → blended transport → secondary fixture correction…')
         self.status.setText(('Lua preload running: ' if mode == 'preload' else 'Cycle running: ') + description)
@@ -680,6 +728,13 @@ class PickPlaceCycleWindow(QDialog):
             self.pickup_ready=False
             self.status.setText('Production ended; Manual mode restored. Jogging is available. Vacuum output was not changed.')
             self._lua_status=payload
+        elif self.job.mode == 'full':
+            self.pickup_ready = False
+            placement = payload['placement']
+            self.status.setText(f"Full cycle completed in {payload['elapsed_seconds']:.2f} s. "
+                f"Vacuum OFF commanded at seated Z {placement['seated_z_mm']:.3f} mm; "
+                f"retracted to checkpoint Z {placement['checkpoint_z_mm']:.3f} mm at corrected XY/yaw. "
+                'Physical release is not sensor-verified. Lua remains active; End production → Manual mode before jogging.')
         elif self.job.mode == 'pickup':
             self.pickup_ready = True
             output_enabled = self.job.execution_mode == 'lua' and self.job.lua_config['vacuum']['enabled']
@@ -696,6 +751,10 @@ class PickPlaceCycleWindow(QDialog):
         self.refresh_controls()
 
     def failure(self, message):
+        self.pickup_ready = False
+        if self.job and self.job.execution_mode == 'lua':
+            try:self._lua_status = RobotStudioLink().state()
+            except Exception:pass
         if self.job and self.job.mode == 'preload':
             self.controller.runtime.setText('Lua compatibility check did not pass: ' + message)
             self._lua_status = dict(lua_preload_error=message)

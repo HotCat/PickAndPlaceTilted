@@ -229,3 +229,31 @@ def test_secondary_fixture_baseline_survives_profile_overwrite(tmp_path, monkeyp
     reopened = ProductionProfileStore(tmp_path/'profiles')
     assert reopened.load('Fixture')['secondary_vision'] == baseline
     assert reopened.load('Fixture')['backtracking'] == template
+
+
+def test_auto_fixture_checkpoint_and_baseline_are_atomic_and_preserved(tmp_path, monkeypatch):
+    from test_backtracking import Scene, secondary_baseline, placement_checkpoint
+    store = ProductionProfileStore(tmp_path/'profiles')
+    sources = {}
+    for key,suffix in [('cad','.dxf'),('intrinsics','.json'),('sift','.npz')]:
+        path=tmp_path/f'{key}{suffix}';path.write_bytes(b'fixture');sources[key]=path
+    kwargs=dict(camera_identity={'backend':'mindvision','serial':'SN'}, parameters=camera_parameters(),
+                image_size=(1600,1200),board_layer='BOARD',sources=sources,anchor_recipe=anchor_recipe())
+    store.save('Fixture',**kwargs)
+    scene=Scene();baseline=secondary_baseline(scene);checkpoint=placement_checkpoint(scene)
+    store.save_backtracking('Fixture',scene.template)
+    monkeypatch.setattr('pcbvision.cad.load_board',lambda *a,**kw:scene.context['board'])
+    heights=dict(seated=checkpoint,checkpoint=checkpoint,speed_percent=3.)
+    store.save_fixture_teaching_settings('Fixture',heights)
+    store.save_secondary_vision('Fixture',baseline,checkpoint=checkpoint,teaching_record={'tested':True})
+    before=store.manifest_path('Fixture').read_bytes()
+    bad=copy.deepcopy(checkpoint);bad['tcp_base'][0]+=1.
+    with pytest.raises(ValueError,match='same measured TCP'):
+        store.save_secondary_vision('Fixture',baseline,checkpoint=bad)
+    assert store.manifest_path('Fixture').read_bytes()==before
+    store.save('Fixture',**kwargs,overwrite=True)
+    data=ProductionProfileStore(store.root).load('Fixture')
+    assert data['fixture_auto_calibration']==heights
+    assert data['pick_place_cycle']['placement_checkpoint']==checkpoint
+    assert data['secondary_vision']==baseline
+    assert data['fixture_teaching_record']=={'tested':True}

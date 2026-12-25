@@ -47,6 +47,12 @@ class MoveRejected(OperatorError):
     """A validated refusal before any motion command was sent to the controller."""
 
 
+class ProductionPlanStale(MoveRejected):
+    """Stopped TCP drift rejected before plan transfer/GO; safe to re-image."""
+    def __init__(self, source):
+        super().__init__(source, rejection_code='production_plan_stale')
+
+
 def error_message(error):
     if isinstance(error, (OperatorError, OperatorValueError)):
         return error.message

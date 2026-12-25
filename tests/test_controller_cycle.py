@@ -141,8 +141,37 @@ def test_changed_pose_or_tool_rejected_before_lua_submission(monkeypatch):
 def test_worker_camera_config_normalization_agrees():
     from fr3_cartesian.lua_cycle import settings as worker_settings
     for cfg in ({},{'vacuum':{'enabled':True,'ignore_confirmation':True}},
-                {'socket_id':3,'port':30000,'vacuum':{'output_bank':1,'output_channel':1}}):
+                {'socket_id':3,'port':30000,'vacuum':{'output_bank':1,'output_channel':1}},
+                {'planning_position_tolerance_mm':.20,'planning_angle_tolerance_deg':.25}):
         assert settings(cfg)==worker_settings(cfg)
+
+
+@pytest.mark.parametrize('key',['planning_position_tolerance_mm','planning_angle_tolerance_deg'])
+@pytest.mark.parametrize('value',[float('nan'),float('inf'),-.1,.049,.501])
+def test_planning_tolerances_are_bounded_in_both_processes(key,value):
+    from fr3_cartesian.lua_cycle import settings as worker_settings
+    for normalize in (settings,worker_settings):
+        with pytest.raises(ValueError,match=key):normalize({key:value})
+
+
+def test_profile_planning_tolerances_survive_control_reload():
+    from PySide6.QtWidgets import QApplication
+    from pcbvision.controller_cycle_controls import ControllerCycleControls
+    app=QApplication.instance() or QApplication([])
+    widget=ControllerCycleControls()
+    try:
+        widget.load({})
+        assert widget.config()['planning_position_tolerance_mm']==.10
+        assert widget.config()['planning_angle_tolerance_deg']==.15
+        widget.planning_position_tolerance_mm.setValue(.20)
+        widget.planning_angle_tolerance_deg.setValue(.25)
+        stored=ProductionProfileStore._validate_pick_place_cycle(dict(execution_mode='lua',lua=widget.config()))
+        widget.load({})
+        widget.load(stored)
+        assert widget.config()['planning_position_tolerance_mm']==.20
+        assert widget.config()['planning_angle_tolerance_deg']==.25
+    finally:
+        widget.close();app.processEvents()
 
 
 def test_heartbeat_rejection_after_acceptance_still_stops_controller(monkeypatch):
@@ -218,3 +247,52 @@ def test_other_session_cannot_supply_matching_failure(monkeypatch):
     s.state=state;s.lua_request=lambda *a,**kw:dict(accepted=True,motion_id=99)
     with pytest.raises(ValueError,match='Studio session changed'):
         r.dispatch(settings({}))
+
+
+def taught_placement(s, checkpoint):
+    seated=copy.deepcopy(checkpoint)
+    seated['plane_xyz'][2]-=12.
+    s.context['fixture_auto_calibration']=dict(seated=seated,checkpoint=copy.deepcopy(checkpoint),speed_percent=3.)
+
+
+def test_full_cycle_seats_at_corrected_xy_yaw_releases_then_retracts(monkeypatch):
+    r,s,calls=runner_scene(monkeypatch)
+    checkpoint=placement_checkpoint(s)
+    taught_placement(s,checkpoint)
+    cfg=settings({'vacuum':{'enabled':True}})
+    def correct(*args,**kwargs):
+        state=s.state()
+        return dict(skipped=False,captured_state=state,target_xyz=[2.,-3.,50.],applied_yaw_deg=4.)
+    r.correct_secondary_fixture=correct
+    result=r.run_cycle('full',cfg,-12.,[],60,100,checkpoint)
+    assert len(calls)==3  # original pickup/carry, secondary correction, placement
+    assert all(p['action']!=3 for phase in calls[:2] for p in phase)
+    seat,retract=calls[-1]
+    assert seat['pose']==pytest.approx([2.,-3.,38.,0.,0.,21.])
+    assert retract['pose']==pytest.approx([2.,-3.,50.,0.,0.,21.])
+    assert [p['action'] for p in calls[-1]]==[3,0]
+    assert all(p['blend']==-1 and p['speed']==3 for p in calls[-1])
+    assert result['placement']['release_commanded']
+
+
+@pytest.mark.parametrize('fault',['missing','stale','disabled','checkpoint_z'])
+def test_full_cycle_rejects_bad_placement_before_pickup(monkeypatch,fault):
+    r,s,calls=runner_scene(monkeypatch)
+    checkpoint=placement_checkpoint(s);taught_placement(s,checkpoint)
+    cfg=settings({'vacuum':{'enabled':True}})
+    if fault=='missing':s.context['fixture_auto_calibration']['seated']=None
+    if fault=='stale':s.context['fixture_auto_calibration']['seated']['tool_signature']='changed'
+    if fault=='disabled':cfg['vacuum']['enabled']=False
+    if fault=='checkpoint_z':checkpoint['plane_xyz'][2]+=1.
+    with pytest.raises(ValueError):r.run_cycle('full',cfg,-12.,[],60,100,checkpoint)
+    assert not calls and not s.commands
+
+
+def test_secondary_failure_never_dispatches_release(monkeypatch):
+    r,s,calls=runner_scene(monkeypatch)
+    checkpoint=placement_checkpoint(s);taught_placement(s,checkpoint)
+    def fail(*a,**kw):raise ValueError('secondary failed')
+    r.correct_secondary_fixture=fail
+    with pytest.raises(ValueError,match='secondary failed'):
+        r.run_cycle('full',settings({'vacuum':{'enabled':True}}),-12,[],60,100,checkpoint)
+    assert len(calls)==1 and all(p['action']!=3 for p in calls[0])

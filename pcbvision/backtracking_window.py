@@ -5,7 +5,7 @@ import threading
 import time
 
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
-from PySide6.QtWidgets import QCheckBox, QDialog, QLabel, QPushButton, QDoubleSpinBox, QVBoxLayout, QMessageBox
+from PySide6.QtWidgets import QCheckBox, QDialog, QLabel, QPushButton, QDoubleSpinBox, QVBoxLayout, QMessageBox, QGroupBox, QScrollArea, QWidget
 
 from .backtracking import (AlignmentRunner, load_context,
                            yaw_pivot_pose, build_pickup_offset, template_identity,
@@ -16,6 +16,7 @@ from .robot_link_client import RobotStudioLink
 class BacktrackingJob(QThread):
     capture_requested = Signal()
     progress = Signal(object)
+    stage = Signal(str)
     succeeded = Signal(object)
     failed = Signal(str)
 
@@ -56,9 +57,14 @@ class BacktrackingJob(QThread):
     def run(self):
         link = RobotStudioLink()
         try:
-            runner = AlignmentRunner(self.context, link, self.capture, self.progress.emit,
-                                     self.cancel, self.xy_tolerance, self.yaw_tolerance)
-            if self.mode == 'reference':
+            from .fixture_teaching import FixtureTeachingRunner
+            runner_type = FixtureTeachingRunner if self.mode == 'fixture_auto' else AlignmentRunner
+            runner = runner_type(self.context, link, self.capture, self.progress.emit,
+                                 self.cancel, self.xy_tolerance, self.yaw_tolerance,
+                                 stage_report=self.stage.emit)
+            if self.mode == 'fixture_auto':
+                payload = runner.run_fixture_teaching()
+            elif self.mode == 'reference':
                 payload = runner.record_vision_reference()
             elif self.mode == 'target':
                 payload = dict(pickup_offset=build_pickup_offset(
@@ -105,7 +111,13 @@ class BacktrackingWindow(QDialog):
         # active. FR3 Studio is a separate process and retains its stop controls.
         self.setWindowModality(Qt.ApplicationModal)
         self.resize(760, 890)
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
         intro = QLabel(
             'Teach: 4 → place PCB in view → 1 → 2. Keep the PCB fixed, jog the nozzle '
             'to its target, then Record nozzle target.\n'
@@ -132,6 +144,27 @@ class BacktrackingWindow(QDialog):
         self.combined.setToolTip('Capture once, combine vision correction and nozzle XY/yaw offset in one MoveL. '
                                  'Keep vision Z. Robot arrival is checked; final visual alignment is not measured.')
         self.secondary_teach = QPushButton('Record destination fixture baseline… / 记录目的地夹具基准…')
+        self.fixture_group = QGroupBox('Single destination auto teaching / 单夹具自动示教')
+        fixture_layout = QVBoxLayout(self.fixture_group)
+        self.fixture_settings = {}
+        self.fixture_seated = QPushButton('Teach seated nozzle Z from current TCP / 记录接触 PCB 时吸嘴 Z')
+        self.fixture_checkpoint = QPushButton('Teach lifted checkpoint Z from current TCP / 记录抬升检查点 Z')
+        self.fixture_heights = QLabel('Seated Z and checkpoint Z: not taught / 尚未示教')
+        self.fixture_heights.setWordWrap(True)
+        self.fixture_speed = QDoubleSpinBox()
+        self.fixture_speed.setRange(1., 100.)
+        self.fixture_speed.setValue(3.)
+        self.fixture_speed.setSuffix(' % · fixture teaching speed / 夹具示教速度')
+        self.fixture_auto = QPushButton('Auto teach destination: align → vacuum → lift → record… / 自动示教目的地…')
+        self.fixture_auto.setToolTip('Use current capture Z without matching pickup Z; image scale must still match. '
+            'Uses the saved cycle vacuum settings. Ends at the taught lifted Z with vacuum retained. '
+            'Both manual record buttons remain available.')
+        for widget in (self.fixture_seated, self.fixture_checkpoint, self.fixture_heights,
+                       self.fixture_speed, self.fixture_auto):
+            fixture_layout.addWidget(widget)
+        self.fixture_seated.clicked.connect(lambda: self.record_fixture_height('seated'))
+        self.fixture_checkpoint.clicked.connect(lambda: self.record_fixture_height('checkpoint'))
+        self.fixture_auto.clicked.connect(lambda: self.start('fixture_auto'))
         self.secondary_correct = QPushButton('Secondary fixture correction (carrying PCB)… / 二次夹具视觉校正（夹持 PCB）…')
         self.cycle_button = QPushButton('Supervised pick/place cycle… / 受监督取放循环…')
         self.cycle_button.clicked.connect(self.open_pick_place_cycle)
@@ -163,6 +196,8 @@ class BacktrackingWindow(QDialog):
         try:
             profile = camera._production_store().load(camera._active_production_profile)
             self.return_limit.setValue(float(profile.get('return_travel_limit_mm', 100.)))
+            self.fixture_settings = profile.get('fixture_auto_calibration', {})
+            self.fixture_speed.setValue(self.fixture_settings.get('speed_percent', 3.))
             template = profile.get('backtracking')
             if template:
                 self.saved_template = template
@@ -190,12 +225,16 @@ class BacktrackingWindow(QDialog):
         self.secondary_correct.clicked.connect(lambda: self.start('secondary_correct'))
         self.cancel.clicked.connect(self.cancel_job)
         self.return_limit.valueChanged.connect(self.save_return_limit)
+        self.fixture_speed.valueChanged.connect(self.save_fixture_speed)
+        self.show_fixture_heights()
         for widget in (self.return_limit, self.return_yaw_pivot, self.record, self.teach, self.target_record,
                        self.offset_summary, self.template_overlay, legend, self.xy_tolerance,
                        self.yaw_tolerance, self.align, self.apply_offset, self.combined,
-                       self.secondary_teach, self.secondary_correct, self.cycle_button,
-                       self.cancel, self.status):
+                       self.secondary_teach, self.fixture_group, self.secondary_correct, self.cycle_button):
             layout.addWidget(widget)
+        # Keep cancellation and progress visible even when setup controls scroll.
+        outer.addWidget(self.cancel)
+        outer.addWidget(self.status)
         self.teach.setEnabled(False)
         self.update_target_controls()
         self.return_yaw_pivot.setEnabled(False)
@@ -221,10 +260,46 @@ class BacktrackingWindow(QDialog):
         except Exception as exc:
             self.template_overlay.setEnabled(False)
             self.template_overlay.setToolTip(str(exc))
-        self.setStyleSheet('QDialog {background:#252d38;color:#edf1f7} QLabel,QCheckBox {color:#edf1f7} '
+        self.setStyleSheet('QDialog,QScrollArea,QScrollArea > QWidget > QWidget {background:#252d38;color:#edf1f7} QLabel,QCheckBox,QGroupBox {color:#edf1f7} '
                            'QDoubleSpinBox {background:#151d27;color:#edf1f7} '
                            'QPushButton {background:#34485b;color:#edf1f7;padding:8px} '
                            'QPushButton:disabled {color:#82909d;background:#263441}')
+
+    def show_fixture_heights(self):
+        texts = []
+        for key, label in (('seated', 'Seated nozzle Z / 接触 Z'), ('checkpoint', 'Lifted checkpoint Z / 抬升 Z')):
+            record = self.fixture_settings.get(key)
+            texts.append(f"{label}: {record['plane_xyz'][2]:.3f} mm" if record else f'{label}: not taught / 未示教')
+        self.fixture_heights.setText(' · '.join(texts))
+
+    def save_fixture_speed(self, value):
+        try:
+            updated = dict(self.fixture_settings, speed_percent=float(value))
+            data = self.camera._production_store().save_fixture_teaching_settings(
+                self.camera._active_production_profile, updated)
+            self.fixture_settings = data['fixture_auto_calibration']
+        except Exception as exc:
+            self.failure(str(exc))
+
+    def record_fixture_height(self, key):
+        if self.job is not None:
+            return
+        try:
+            from .backtracking import build_placement_checkpoint
+            context = load_context(self.camera._production_store(), self.camera._active_production_profile,
+                                   self.camera._camera_intrinsic_identity(), self.camera._capabilities)
+            record = build_placement_checkpoint(context, RobotStudioLink().state())
+            updated = dict(context.get('fixture_auto_calibration', {}), speed_percent=self.fixture_speed.value())
+            updated[key] = record
+            data = self.camera._production_store().save_fixture_teaching_settings(context['name'], updated)
+            self.fixture_settings = data['fixture_auto_calibration']
+            self.show_fixture_heights()
+            self.update_target_controls()
+            self.status.setText(f"Fixture {key} Z recorded: {record['plane_xyz'][2]:.3f} mm. No motion sent. "
+                                'Before auto teaching, jog to a clear camera view above the seated PCB.')
+            self.camera._message(self.status.text())
+        except Exception as exc:
+            self.failure(str(exc))
 
     def save_return_limit(self, value):
         try:
@@ -235,6 +310,9 @@ class BacktrackingWindow(QDialog):
 
     def update_target_controls(self):
         self.return_limit.setEnabled(self.job is None)
+        self.fixture_group.setEnabled(self.job is None)
+        self.fixture_auto.setEnabled(self.job is None and self.saved_pickup_offset is not None and
+            bool(self.fixture_settings.get('seated') and self.fixture_settings.get('checkpoint')))
         try:
             template_identity(self.saved_template)
             ready = True
@@ -343,6 +421,31 @@ class BacktrackingWindow(QDialog):
                 raise ValueError('Record initial vision position with button 1 before capturing the template')
             if mode == 'target':
                 template_identity(context.get('template'))
+            if mode == 'fixture_auto':
+                from .fixture_teaching import validate_teaching
+                from .backtracking import validate_state
+                state = RobotStudioLink().state()
+                validate_state(state, context['planar'], capture_height=False, motion=True,
+                               tool=context['template']['tool_signature'])
+                settings, config = validate_teaching(context, state)
+                io = config['vacuum']
+                prompt = (f"Capture Z: {state['plane_xyz'][2]:.3f} mm (pickup absolute Z check omitted).\n"
+                          f"Seated nozzle Z: {settings['seated']['plane_xyz'][2]:.3f} mm.\n"
+                          f"Lifted checkpoint Z: {settings['checkpoint']['plane_xyz'][2]:.3f} mm.\n"
+                          f"Teaching speed: {settings['speed_percent']:g}%.\n"
+                          f"Vacuum: {'control box' if io['output_bank']==0 else 'tool'} DO {io['output_channel']}, "
+                          f"ON={io['active_level']}; confirmation {'IGNORED' if io['ignore_confirmation'] else 'required'}, "
+                          f"dwell {io['dwell_ms']} ms.\n\n"
+                          'Seat the PCB fully in the fixture. Keep camera distance approximately equal to pickup. '
+                          'Review clearance for one XY/yaw alignment, straight descent and straight lift. '
+                          'The app checks image scale (5%) but cannot infer contact height. '
+                          'Vacuum stays ON at completion or cancellation; no automatic release. '
+                          'On success, replace both placement checkpoint and fixture baseline. '
+                          'This prepares a teaching Lua receiver; preload the production route again afterwards.\n\n'
+                          '请将 PCB 完全放入夹具，确认接触高度和升降路径。自动定位、下降、吸真空、抬升后保存基准，不自动释放。')
+                if QMessageBox.question(self, 'Review automatic fixture teaching / 确认夹具自动示教', prompt,
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
             if mode == 'secondary_teach':
                 if not context.get('template') or context['template'].get('fingerprint') != context['fingerprint']:
                     raise ValueError('Teach the primary PCB image template for the current production profile first')
@@ -428,6 +531,7 @@ class BacktrackingWindow(QDialog):
             self.job = job
             job.capture_requested.connect(self.capture)
             job.progress.connect(self.progress)
+            job.stage.connect(self.stage_message)
             job.succeeded.connect(self.success)
             job.failed.connect(self.failure)
             job.finished.connect(self.finished_job)
@@ -435,6 +539,8 @@ class BacktrackingWindow(QDialog):
                       self.secondary_teach, self.secondary_correct, self.record,
                       self.teach, self.align, self.return_yaw_pivot,
                       self.xy_tolerance, self.yaw_tolerance, self.return_limit): w.setEnabled(False)
+            self.fixture_group.setEnabled(False)
+            self.cycle_button.setEnabled(False)
             self.cancel.setEnabled(True)
             self.status.setText('Working… / 正在处理…')
             job.start()
@@ -458,6 +564,10 @@ class BacktrackingWindow(QDialog):
     def camera_message(self, message):
         if self.job and message.startswith(('Snapshot failed:', 'Live view failed:')):
             self.job.accept_frame(error=message)
+
+    def stage_message(self, text):
+        self.status.setText(text)
+        self.camera._message(text)
 
     def progress(self, payload):
         # Intermediate detections drive the control loop only. Painting them
@@ -488,7 +598,19 @@ class BacktrackingWindow(QDialog):
     def success(self, payload):
         if self.job is None or self.job.cancel.is_set(): return
         try:
-            if self.job.mode == 'reference':
+            if self.job.mode == 'fixture_auto':
+                self.camera._production_store().save_secondary_vision(
+                    self.job.context['name'], payload['secondary_vision'],
+                    checkpoint=payload['placement_checkpoint'], teaching_record=payload['teaching_record'])
+                self.saved_secondary = payload['secondary_vision']
+                self._secondary_error = ''
+                if self.preview:
+                    self.preview.result = payload['result']
+                self.status.setText('Fixture baseline and placement checkpoint saved together. '
+                    'Robot remains at lifted checkpoint Z with vacuum ON. '
+                    'Preload the production Lua route again before running a cycle. / '
+                    '夹具基准与放置检查点已保存，真空保持开启，请重新预加载生产路线。')
+            elif self.job.mode == 'reference':
                 self.vision_reference = payload
                 self.status.setText(f"Initial vision position recorded: {payload['xyz']}, yaw {payload['yaw_deg']:.3f}°. "
                                     'Keep robot and PCB still; click 2 to capture template. / 保持机器人和 PCB 不动，点击 2 保存模板。')

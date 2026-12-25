@@ -663,3 +663,86 @@ def test_continuous_cycle_order_timing_and_failure_boundaries(outcome):
     else:
         assert len(failures) == 1 and not successes
         assert stages[-1].startswith('Combined pickup + transport: stopped after ')
+
+
+def test_auto_fixture_button_keeps_manual_controls_and_saves_pair(monkeypatch):
+    from test_fixture_teaching import setup_scene
+    from test_backtracking import secondary_baseline
+    from pcbvision.fixture_teaching import FixtureTeachingRunner
+    from PySide6.QtWidgets import QScrollArea
+    app=QApplication.instance() or QApplication([])
+    runner,scene,calls,frames=setup_scene(monkeypatch)
+    camera=Camera();camera.scene=scene
+    context=dict(scene.context,name='test')
+    store=camera._production_store.return_value
+    store.load.return_value=dict(backtracking=scene.template,pickup_offset=context['pickup_offset'],
+                                 fixture_auto_calibration=context['fixture_auto_calibration'])
+    dialog=None
+    def factory(*a,**kw):
+        value=FixtureTeachingRunner(*a,**kw,clock=scene.clock,pause=scene.sleep)
+        value.dispatch=runner.dispatch
+        return value
+    try:
+        with patch('pcbvision.backtracking_window.load_context',return_value=context), \
+             patch('pcbvision.backtracking_window.RobotStudioLink',return_value=scene), \
+             patch('pcbvision.fixture_teaching.FixtureTeachingRunner',side_effect=factory), \
+             patch('pcbvision.backtracking_window.QMessageBox.question',return_value=QMessageBox.Yes):
+            dialog=BacktrackingWindow(camera)
+            assert dialog.findChild(QScrollArea) is not None
+            assert dialog.secondary_teach.isEnabled() and dialog.fixture_auto.isEnabled()
+            dialog.fixture_auto.click()
+            wait_for(app,lambda:dialog.job is None)
+            assert 'saved together' in dialog.status.text()
+            saved=store.save_secondary_vision.call_args
+            assert saved.args[0]=='test'
+            assert saved.kwargs['checkpoint']['tcp_base']==saved.args[1]['capture_tcp_base']
+            assert camera.frames==2
+            assert dialog.secondary_teach.isEnabled() and dialog.fixture_auto.isEnabled()
+            store.save_backtracking.assert_not_called()
+            store.save_pickup_offset.assert_not_called()
+    finally:
+        if dialog:dialog.close()
+        camera.close();app.processEvents()
+
+
+def test_full_cycle_button_is_separate_and_requires_lua_release_support():
+    from pcbvision.pick_place_cycle_window import PickPlaceCycleWindow
+    from pcbvision.production_profiles import ProductionProfileStore
+    from test_backtracking import secondary_baseline,make_offset
+    from test_controller_cycle import taught_placement
+    from PySide6.QtCore import QSignalBlocker
+    app=QApplication.instance() or QApplication([])
+    camera=Camera();s=camera.scene
+    checkpoint=placement_checkpoint(s);taught_placement(s,checkpoint)
+    context=dict(s.context,name='test',pickup_offset=make_offset(s),secondary_vision=secondary_baseline(s))
+    settings=ProductionProfileStore._validate_pick_place_cycle(dict(
+        execution_mode='lua',lua={'vacuum':{'enabled':True,'ignore_confirmation':True}},
+        pickup_descent_mm=-12,placement_checkpoint=checkpoint))
+    store=camera._production_store.return_value
+    store.pick_place_cycle_settings.return_value=settings
+    dialog=None
+    try:
+        with patch('pcbvision.pick_place_cycle_window.load_context',return_value=context):
+            dialog=PickPlaceCycleWindow(camera)
+        dialog.lua_status_timer.stop()
+        dialog._lua_status=dict(lua_runtime={'vacuum_release':True})
+        with patch.object(dialog,'lua_block_reason',return_value=None):
+            dialog.review.setChecked(True);dialog.refresh_controls()
+            assert dialog.start_full.isEnabled() and dialog.start_combined.isEnabled()
+            with patch.object(dialog,'_get_context',return_value=(context,settings)), \
+                 patch.object(dialog,'_start_job') as start, \
+                 patch('pcbvision.pick_place_cycle_window.QMessageBox.question',return_value=QMessageBox.Yes):
+                dialog.start_full.click()
+                start.assert_called_once_with(context,'full',settings)
+                start.reset_mock()
+                dialog.start_combined.click()
+                start.assert_called_once_with(context,'combined',settings)
+            dialog._lua_status={'lua_runtime':{}}
+            dialog.refresh_controls()
+            assert not dialog.start_full.isEnabled() and dialog.start_combined.isEnabled()
+            with QSignalBlocker(dialog.controller.mode):dialog.controller.mode.setCurrentIndex(0)
+            dialog.refresh_controls()
+            assert not dialog.start_full.isEnabled() and 'Lua' in dialog.start_full.toolTip()
+    finally:
+        if dialog:dialog.close()
+        camera.close();app.processEvents()

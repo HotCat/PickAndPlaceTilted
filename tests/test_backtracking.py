@@ -490,6 +490,21 @@ def test_secondary_correction_rejects_stale_or_unbounded_input_before_move(monke
     assert not scene.commands and scene.stops == 0
 
 
+def test_secondary_retains_fine_detector_when_primary_ocr_recipe_exists(monkeypatch):
+    scene = Scene()
+    scene.context['primary_registration'] = {'schema': 'pcbvision.silkscreen.v1'}
+    observed = scene.image()
+    modes = []
+    monkeypatch.setattr('pcbvision.silkscreen.estimate_silkscreen_pose',
+                        lambda *a, **kw: pytest.fail('Primary coarse OCR must not replace fine secondary detection'))
+    monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose',
+                        lambda *a, **kw: modes.append(kw['partial']) or observed)
+    runner = AlignmentRunner(scene.context, scene, lambda: observed,
+                             clock=scene.clock, pause=scene.sleep)
+    result, _ = runner.observe(partial=True)
+    assert result is observed and modes == [True]
+
+
 @pytest.mark.parametrize('mirrored', [False, True])
 @pytest.mark.parametrize('angle', [-19., 19.])
 def test_combined_correction_uses_tcp_pivot_and_affine_angle_not_image_center(mirrored, angle):

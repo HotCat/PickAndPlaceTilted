@@ -145,7 +145,9 @@ class SIFTReference:
         inliers = inliers.ravel().astype(bool)
         count = int(inliers.sum())
         if count < 10 or count / len(unique) < .4:
-            raise ValueError("SIFT match consensus is too weak")
+            raise ValueError(f"SIFT match consensus is too weak: {count}/{len(unique)} inliers "
+                             f"({count / len(unique):.1%}); require at least 10 inliers and 40.0% consensus "
+                             f"(target keypoints={len(keypoints)}, search scale={factor:.4f})")
         ref_outline = project(np.concatenate(board.outline), self.cad_to_reference)
         span = np.ptp(ref_outline, axis=0)
         coverage = np.ptp(source[inliers], axis=0) / np.maximum(span, 1)
@@ -164,6 +166,7 @@ class SIFTReference:
         matrix = transform @ np.vstack((self.cad_to_reference, [0., 0., 1.]))
         rms = float(np.sqrt(np.mean(np.sum((project(source[inliers], transform) - target[inliers])**2, axis=1))))
         return matrix, {"sift_matches": len(unique), "sift_inliers": count, "sift_rms_px": rms,
+                        "sift_inlier_ratio": count / len(unique),
                         "sift_search_scale": factor}
 
 

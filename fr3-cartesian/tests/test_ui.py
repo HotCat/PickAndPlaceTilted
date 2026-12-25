@@ -1451,6 +1451,20 @@ def test_camera_bridge_coordinates_xy_yaw_in_one_target_and_retains_caps(tmp_pat
             rejected = Future(); window.camera_link_move_requested(dict(request, **change), rejected)
             assert not rejected.result()['accepted']
         assert len(sent) == 1
+        # The step widget and the camera bridge both allow the new 30 mm
+        # ceiling; the camera's configured shared travel cap still applies.
+        assert window.step.maximum() == 30.
+        window.base_linear_limit.setValue(30.)
+        large = dict(request, dx_mm=18., dy_mm=24.)
+        accepted = Future(); window.camera_link_move_requested(large, accepted)
+        assert accepted.result()['accepted']
+        assert len(sent) == 2
+        for cap, dx in ((30., 18.01), (10., 18.)):
+            window.base_linear_limit.setValue(cap)
+            rejected = Future()
+            window.camera_link_move_requested(dict(large, dx_mm=dx), rejected)
+            assert not rejected.result()['accepted']
+        assert len(sent) == 2
     finally:
         window.connected = False; window.close(); app.processEvents()
 
@@ -1549,6 +1563,33 @@ def test_camera_move_outcome_publishes_worker_refusal_with_matching_id(tmp_path)
         assert next_response.result()['motion_id'] != first_id
         assert window.robot_link_snapshot()['camera_motion']['status'] == 'pending'
     finally:
+        window.close(); app.processEvents()
+
+
+@pytest.mark.parametrize('kind,typed,keeps_authorization', [
+    ('lua_phase', True, True), ('lua_phase', False, False), ('relative_z', True, False),
+])
+def test_only_typed_idle_lua_plan_refusal_keeps_camera_authorization(
+        tmp_path, monkeypatch, kind, typed, keeps_authorization):
+    from fr3_cartesian.messages import Message, ProductionPlanStale
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(settings=QSettings(str(tmp_path/'stale-plan.ini'), QSettings.IniFormat), backend='simulator')
+    disarmed = []
+    try:
+        monkeypatch.setattr(window, 'refresh', lambda: None)
+        monkeypatch.setattr(window, 'disarm', lambda: disarmed.append(True))
+        window.connected = True
+        window.camera_motion = dict(id='phase-42', kind=kind, status='pending')
+        text = 'TCP moved since production planning; acquire again'
+        message = ProductionPlanStale(text).message if typed else Message(text)
+        window.move_rejected(message)
+        assert window.connected
+        assert bool(disarmed) is (not keeps_authorization)
+        assert window.camera_motion['id'] == 'phase-42'
+        assert window.camera_motion['status'] == 'rejected'
+        assert (window.camera_motion.get('rejection_code') == 'production_plan_stale') is keeps_authorization
+    finally:
+        window.connected = False
         window.close(); app.processEvents()
 
 

@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 from .client import RobotClient
 from .geometry import (Plane, calibrate_pivot, checked_target, check_current_plane_position, rotation,
                        checked_sequence_target, check_pick_point, perpendicular_tool_orientation,
-                       rotate_about_axis)
+                       rotate_about_axis, WORKPIECE_LINEAR_MAX_MM)
 from .i18n import LANGUAGES, translate
 from .messages import Message, OperatorValueError, error_message
 from .persistence import read_calibration, write_calibration
@@ -632,7 +632,7 @@ class MainWindow(QMainWindow):
         box.addWidget(self.camera_unfocused_motion)
         box.addWidget(self.paragraph('Check this before switching to Planar camera calibration. Studio will keep Cartesian motion enabled while unfocused only for its tokenized local camera link; held jogs still stop on focus loss, and every camera move must be explicitly confirmed and pass the same plane and travel checks.'))
         row = QHBoxLayout()
-        self.step = number(.1, 10, 1, 2, ' mm')
+        self.step = number(.1, WORKPIECE_LINEAR_MAX_MM, 1, 2, ' mm')
         self.speed = number(3, 100, 3, 1, ' %')
         self.speed.setToolTip(self.tr('Speed percentage for workpiece-plane XYZ jogs and absolute moves. Independent from Base Frame Cartesian Jog → TCP jog speed.'))
         self.hold = self.checkbox('Hold arrows to repeat 1 mm steps')
@@ -1108,6 +1108,10 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def move_rejected(self, message):
+        stale_plan = bool(isinstance(message, Message) and
+            message.values.get('rejection_code') == 'production_plan_stale' and
+            self.camera_motion and self.camera_motion.get('status') == 'pending' and
+            self.camera_motion.get('kind') == 'lua_phase')
         preload_rejected = bool(self.camera_motion and self.camera_motion.get('status') == 'pending'
                                 and self.camera_motion.get('kind') == 'lua_preload')
         self.yaw_pivot_return_pending = False
@@ -1117,11 +1121,18 @@ class MainWindow(QMainWindow):
             # camera to wait for a target that will never be reached.
             self.camera_motion = dict(self.camera_motion, status='rejected',
                                       error=message.english() if isinstance(message, Message) else str(message))
+        if stale_plan:
+            self.camera_motion['rejection_code'] = 'production_plan_stale'
         self.orientation_alignment_pending = False
         self.rotation_jog_pending = False
         self.task_running = False
         self.task_path = []
-        if preload_rejected:
+        if stale_plan:
+            # Worker guarantees no plan was sent and the owned Lua program is
+            # stopped at its idle boundary. Keep authorization for one fresh
+            # secondary-image attempt or a normal END → Manual operation.
+            self.log('Production plan not sent: {reason}. Waiting for a fresh image or Manual exit; connection remains open.', reason=message)
+        elif preload_rejected:
             self.lua_runtime = None
             self.lua_preload_error = message.english() if isinstance(message, Message) else str(message)
             self.log('Lua preload not started: {reason}. Connection remains open.', reason=message)
@@ -1537,7 +1548,7 @@ class MainWindow(QMainWindow):
                 raise ValueError('Taught nozzle offset requires a captured TCP, vision Z and workpiece XY/yaw only')
             # Reviewed fixture geometry uses one absolute-size MoveL; iterative
             # image corrections retain their small shared commissioning limits.
-            cap = 100. if taught_offset else min(self.base_linear_limit.value(), 10.)
+            cap = 100. if taught_offset else min(self.base_linear_limit.value(), WORKPIECE_LINEAR_MAX_MM)
             if distance > cap + 1e-9 or (abs(yaw_delta) <= 1e-4 and distance < .05):
                 raise ValueError(f'Camera correction {distance:.2f} mm is outside the per-move limit (0.05–{cap:.1f} mm)')
             if abs(yaw_delta) > 1e-4 and abs(dz) > .001:
@@ -2531,6 +2542,15 @@ def main():
     parser.add_argument('--backend', choices=('robot', 'simulator'), help='Initial backend; starts disconnected')
     parser.add_argument('--log-stdout', action='store_true', help='Also publish operator messages to launcher logs')
     args = parser.parse_args()
+    if not args.smoke_test:
+        # Standalone Studio must not compete with the integrated stress owner.
+        # Import from the companion application only when that package exists.
+        try:
+            from pcbvision.production_guard import check_production_closed
+        except ImportError:
+            check_production_closed = None
+        if check_production_closed:
+            check_production_closed()
     app = QApplication(sys.argv[:1])
     app.setStyle('Fusion')
     window = MainWindow(language=args.language, session_path=args.session_path,

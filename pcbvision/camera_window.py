@@ -103,6 +103,7 @@ class CameraWorker(QThread):
     production_profile_loaded = Signal(object)
     message = Signal(str)
     command_done = Signal()
+    command_failed = Signal(str, str)
 
     def __init__(self, camera_factory=_make_camera, parent=None):
         super().__init__(parent)
@@ -282,6 +283,7 @@ class CameraWorker(QThread):
                                 pass
                         live = bool(camera and camera.is_streaming)
                         self.message.emit(f"{command.capitalize()} failed: {exc}")
+                        self.command_failed.emit(command, str(exc))
                     finally:
                         self.state_changed.emit(bool(camera and camera.is_open), live)
                         self.command_done.emit()
@@ -317,17 +319,21 @@ class PcbPoseJob(QThread):
     succeeded = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, frame, board, intrinsics, reference=None, parent=None, anchor_recipe=None):
+    def __init__(self, frame, board, intrinsics, reference=None, parent=None, anchor_recipe=None, primary_registration=None):
         super().__init__(parent)
         self.frame = frame
         self.board = board
         self.intrinsics = intrinsics
         self.reference = reference
         self.anchor_recipe = anchor_recipe
+        self.primary_registration = primary_registration
 
     def run(self):
         try:
-            if self.anchor_recipe is not None:
+            if self.primary_registration is not None:
+                from .silkscreen import estimate_silkscreen_pose
+                result = estimate_silkscreen_pose(self.frame, self.board, self.intrinsics, self.primary_registration)
+            elif self.anchor_recipe is not None:
                 from .probe_registration import estimate_probe_pose
                 result = estimate_probe_pose(self.frame, self.board, self.intrinsics,
                                              self.reference, self.anchor_recipe)
@@ -374,6 +380,8 @@ class CameraWindow(QWidget):
         self._pcb_sift_reference = None
         self._pcb_sift_path = ''
         self._pcb_anchor_recipe = None
+        self._pcb_primary_registration = None
+        self.silkscreen_window = None
         self._planar_profile_path = ''
         self._planar_profile_data = None
         self._active_production_profile = ''
@@ -474,9 +482,16 @@ class CameraWindow(QWidget):
             'Pair at least two CAD probe-pad centers with the current image. This fit does not use fixture holes.'
         )
         self.pcb_anchor_editor_button.clicked.connect(self._open_anchor_editor)
+        self.pcb_anchor_editor_button.setEnabled(False)
+        self.pcb_anchor_editor_button.hide()
+        self.pcb_silkscreen_button = QPushButton('Select silkscreen fiducials (CPU OCR)… / 选择丝印基准…')
+        self.pcb_silkscreen_button.clicked.connect(self._open_silkscreen_editor)
+        self.pcb_secondary_editor_button = QPushButton('Secondary correction reference… / 二次校正参考…')
+        self.pcb_secondary_editor_button.setToolTip('Maintain the existing probe-pad/SIFT reference used only by secondary correction after OCR is selected.')
+        self.pcb_secondary_editor_button.clicked.connect(self._open_anchor_editor)
         self.pcb_anchor_info = QLabel(
-            'Use at least two matched probe pads. Fixture holes are shown as predictions only and do not gate the fit. '
-            '/ 至少匹配两个探针焊盘；夹具孔仅作预测显示，不参与配准校验。'
+            'Primary pickup: select FEITIAN + revision silkscreen boxes. Secondary correction keeps its existing reference. '
+            '/ 首次取料使用两组丝印框；二次校正保持原参考。'
         )
         self.pcb_anchor_info.setWordWrap(True)
         self.pcb_estimate_button = QPushButton(
@@ -488,7 +503,7 @@ class CameraWindow(QWidget):
         # the manually matched probe-pad path in the operator UI.
         self.pcb_estimate_button.hide()
         self.pcb_evaluate_button = QPushButton('Evaluate PCB registration / 评估 PCB 配准')
-        self.pcb_evaluate_button.setToolTip('Capture a fresh frame and run the selected profile’s probe-pad/SIFT recipe')
+        self.pcb_evaluate_button.setToolTip('Capture a fresh undistorted frame and evaluate the selected primary detector')
         self.pcb_evaluate_button.clicked.connect(self._request_profile_registration)
         production_form.addWidget(self.pcb_evaluate_button)
         self.backtracking_button = QPushButton('Vision-guided backtracking… / 视觉回溯定位…')
@@ -504,11 +519,10 @@ class CameraWindow(QWidget):
         for widget in (self.pcb_cad_button, self.pcb_cad_info, self.pcb_advanced_toggle, self.pcb_advanced_group,
                        self.pcb_intrinsics_button, self.pcb_intrinsics_info,
                        self.pcb_sift_button, self.pcb_sift_info,
-                       self.pcb_anchor_editor_button, self.pcb_anchor_info):
+                       self.pcb_silkscreen_button, self.pcb_secondary_editor_button, self.pcb_anchor_info):
             pcb_form.addWidget(widget)
         self.pcb_group.setToolTip(
-            'Probe-pad registration uses manually matched CAD/image centers. The automatic estimate button still uses '
-            'the separate fixture-circle detector. Camera-matched intrinsics are required for rectified probe registration.'
+            'Select two CAD silkscreen rectangles for first-stage CPU OCR. Camera-matched intrinsics are applied before detection.'
         )
         self.crosshair = QCheckBox("Center crosshair / 中心十字线")
         self.crosshair.setChecked(preview_only)
@@ -916,13 +930,32 @@ class CameraWindow(QWidget):
         try:
             from .cad import load_board
             board = load_board(self._pcb_dxf_path, layer)
+            previous_board = self._pcb_board
             self._pcb_board = board
-            # A reference encodes CAD identity and must be revalidated when a
-            # new drawing is selected; discard any in-memory old-board match.
-            self._pcb_sift_reference = None
-            self._pcb_sift_path = ''
-            self._pcb_anchor_recipe = None
-            self.pcb_sift_info.setText('Optional: improves identity when fixture holes are obscured / 可选：夹具孔被遮挡时提高识别稳定性')
+            # Adding silkscreen rectangles need not discard a valid secondary
+            # reference. Preserve it only after exact origin/outline and saved
+            # pad identities have been checked against the shared new CAD.
+            compatible = False
+            if previous_board is not None and self._pcb_sift_reference is not None and self._pcb_anchor_recipe is not None:
+                try:
+                    from .probe_registration import _probe_features
+                    if (not np.allclose(previous_board.origin, board.origin, atol=1e-4, rtol=0)
+                            or len(previous_board.outline) != len(board.outline)
+                            or any(a.shape != b.shape or not np.allclose(a, b, atol=1e-4, rtol=0)
+                                   for a, b in zip(previous_board.outline, board.outline))):
+                        raise ValueError('CAD outline/origin changed')
+                    self._pcb_sift_reference.validate_board(board)
+                    _probe_features(board, self._pcb_anchor_recipe)
+                    compatible = True
+                except (ValueError, TypeError, AttributeError):
+                    pass
+            if not compatible:
+                self._pcb_sift_reference = None
+                self._pcb_sift_path = ''
+                self._pcb_anchor_recipe = None
+            self._pcb_primary_registration = None
+            self.pcb_sift_info.setText('Secondary reference verified against the shared CAD' if compatible
+                                      else 'Secondary reference: teach probe pads and SIFT / 示教二次校正参考')
             self._settings.setValue('pcb/dxf_path', self._pcb_dxf_path)
             self._settings.setValue('pcb/layer', layer)
             self._pcb_overlay_frame = None
@@ -1132,6 +1165,29 @@ class CameraWindow(QWidget):
             self._pcb_pose_pending = False
             self._message(f'Cannot start PCB pose estimate: {exc}')
 
+    def _open_silkscreen_editor(self):
+        if self.silkscreen_window is not None:
+            self.silkscreen_window.raise_()
+            return
+        if self.backtracking_window or self._anchor_editor_image or self.planar_window or self.intrinsic_window:
+            self._message('Close the other calibration/backtracking window before editing silkscreen fiducials')
+            return
+        if self._pcb_board is None or self._pcb_intrinsics is None:
+            self._message('Load the PCB CAD and matching camera intrinsics first')
+            return
+        from .silkscreen_window import SilkscreenWindow
+        self.silkscreen_window = SilkscreenWindow(self)
+        self.silkscreen_window.saved.connect(self._silkscreen_saved)
+        self.silkscreen_window.finished.connect(lambda _: setattr(self, 'silkscreen_window', None))
+        self.silkscreen_window.show()
+
+    def _silkscreen_saved(self, recipe, path):
+        self._pcb_primary_registration = recipe
+        self.pcb_anchor_info.setText('Primary: PaddleOCR CPU silkscreen. Secondary: existing probe/SIFT reference. Re-teach pickup template and nozzle target.')
+        self._pcb_overlay_frame = None
+        self._update_controls()
+        self._message('Silkscreen primary recipe ready; first-stage evaluation uses CPU OCR and both stages share the main CAD. Re-teach pickup/nozzle records; a changed CAD also requires reviewing secondary teaching.')
+
     def _request_profile_registration(self):
         """Capture and evaluate a fresh frame using the active production recipe."""
         if not self._active_production_profile:
@@ -1140,8 +1196,8 @@ class CameraWindow(QWidget):
         if self._pcb_board is None or self._pcb_intrinsics is None:
             self._message('The production profile is missing PCB CAD or matching intrinsics')
             return
-        if self._pcb_sift_reference is None or self._pcb_anchor_recipe is None:
-            self._message('The production profile is missing its SIFT reference or probe-pad recipe')
+        if self._pcb_primary_registration is None:
+            self._message('Select and save silkscreen fiducials for first-stage registration')
             return
         if not self._is_open or self._busy or self._pcb_pose_job is not None:
             self._message('Wait for the camera to be ready before evaluating registration')
@@ -1185,7 +1241,8 @@ class CameraWindow(QWidget):
         self._pcb_pose_pending = False
         self._pcb_pose_job = PcbPoseJob(frame.copy(), self._pcb_board, self._pcb_intrinsics,
                                         self._pcb_sift_reference, self,
-                                        anchor_recipe=self._pcb_anchor_recipe)
+                                        anchor_recipe=self._pcb_anchor_recipe,
+                                        primary_registration=self._pcb_primary_registration)
         self._pcb_pose_job.succeeded.connect(self._pcb_pose_succeeded)
         self._pcb_pose_job.failed.connect(self._pcb_pose_failed)
         self._pcb_pose_job.finished.connect(self._pcb_pose_finished)
@@ -1210,7 +1267,11 @@ class CameraWindow(QWidget):
             f"CAD +X rotation: {result['angle_deg']:+.2f}° (clockwise in image)",
             f"Scale: {result['scale_px_per_mm']:.3f} px/mm · method: {method}",
         ]
-        if 'probe_pair_count' in details:
+        if 'matched_text' in details:
+            lines.append(f"OCR boxes: {len(details['matched_text'])} · CAD fit RMS: "
+                         f"{details['fit_rms_mm']:.3f} mm · CPU registration: {details['seconds']:.3f} s")
+            lines.append('Observed text: '+' | '.join(details['matched_text']))
+        elif 'probe_pair_count' in details:
             lines.append(
                 f"Probe pairs: {details.get('probe_pair_count', 0)} · fit RMS: "
                 f"{details.get('probe_fit_rms_px', 0.):.2f} px · fixture holes not used"
@@ -1300,6 +1361,8 @@ class CameraWindow(QWidget):
         self.intrinsic_button.setEnabled(enabled and self._is_open)
         self.planar_button.setEnabled(enabled and self._is_open)
         self.pcb_intrinsics_button.setEnabled(enabled and self._is_open)
+        self.pcb_silkscreen_button.setEnabled(enabled and self._is_open and self._pcb_board is not None and self._pcb_intrinsics is not None)
+        self.pcb_secondary_editor_button.setEnabled(enabled and self._pcb_board is not None)
         self.pcb_sift_button.setEnabled(enabled and self._pcb_board is not None)
         self.pcb_cad_button.setEnabled(enabled and not self._pcb_pose_pending and self._pcb_pose_job is None)
         self.pcb_layer_combo.setEnabled(bool(self._pcb_dxf_path) and not self._pcb_pose_pending and self._pcb_pose_job is None)
@@ -1308,7 +1371,7 @@ class CameraWindow(QWidget):
                                                 and self._pcb_pose_job is None))
         self.pcb_evaluate_button.setEnabled(bool(
             enabled and self._is_open and self._pcb_board is not None and self._pcb_intrinsics is not None
-            and self._pcb_sift_reference is not None and self._pcb_anchor_recipe is not None
+            and self._pcb_primary_registration is not None
             and self._anchor_editor_image is None
             and not self._pcb_pose_pending and self._pcb_pose_job is None
         ))
@@ -1451,8 +1514,12 @@ class CameraWindow(QWidget):
             import json
             paths = {key: self._production_store().asset_path(name, key) for key in data['assets']}
             board = load_board(paths['cad'], data['board_layer'])
-            SIFTReference.load(paths['sift'], board)
-            _probe_features(board, json.loads(paths['anchors'].read_text(encoding='utf-8')))
+            if 'sift' in paths:
+                SIFTReference.load(paths['sift'], board)
+            if 'anchors' in paths:
+                _probe_features(board, json.loads(paths['anchors'].read_text(encoding='utf-8')))
+            from .silkscreen import load_profile_recipe
+            load_profile_recipe(self._production_store(), name, data, board)
             if 'planar' in paths:
                 planar = json.loads(paths['planar'].read_text(encoding='utf-8'))
                 if planar.get('schema') != 3 or planar.get('method') != 'opencv-12pose-xy-yaw-undistorted':
@@ -1477,11 +1544,13 @@ class CameraWindow(QWidget):
             # are validated against its exact geometric features.
             self._set_pcb_cad(paths['cad'], data['board_layer'])
             self._set_pcb_intrinsics(str(paths['intrinsics']))
-            reference = SIFTReference.load(paths['sift'], self._pcb_board)
-            with paths['anchors'].open(encoding='utf-8') as stream:
-                recipe = json.load(stream)
+            reference = SIFTReference.load(paths['sift'], self._pcb_board) if 'sift' in paths else None
+            recipe = json.loads(paths['anchors'].read_text()) if 'anchors' in paths else None
             from .probe_registration import _probe_features
-            _probe_features(self._pcb_board, recipe)
+            if recipe is not None:
+                _probe_features(self._pcb_board, recipe)
+            from .silkscreen import load_profile_recipe
+            self._pcb_primary_registration = load_profile_recipe(store, name, data, self._pcb_board)
             planar = None
             if 'planar' in paths:
                 with paths['planar'].open(encoding='utf-8') as stream:
@@ -1489,7 +1558,7 @@ class CameraWindow(QWidget):
                 if planar.get('schema') != 3 or planar.get('method') != 'opencv-12pose-xy-yaw-undistorted':
                     raise ValueError('Bundled planar camera-to-workpiece calibration has an unsupported format')
             self._pcb_sift_reference = reference
-            self._pcb_sift_path = str(paths['sift'])
+            self._pcb_sift_path = str(paths['sift']) if 'sift' in paths else ''
             self._pcb_anchor_recipe = recipe
             from .shared_calibration import selected_path
             if selected_path() is None:
@@ -1500,10 +1569,10 @@ class CameraWindow(QWidget):
             self._active_production_profile = name
             self._startup_stage = None
             self._settings.setValue('production/last_profile', name)
-            self.pcb_sift_info.setText(f'{paths["sift"].name} · {len(reference.points)} PCB features')
+            self.pcb_sift_info.setText(f'Secondary reference: {len(reference.points)} features' if reference is not None else 'Secondary reference not taught')
             self.production_profile_info.setText(
-                f'{name} loaded · CAD: {paths["cad"].name} · layer: {data["board_layer"]} · '
-                f'intrinsics, camera settings, {len(recipe["probe_anchors"])} probe pads and SIFT ready' +
+                f'{name} loaded · CAD: {paths["cad"].name} · layer: {data["board_layer"]} · ' +
+                ('CPU OCR first-stage fiducials ready' if self._pcb_primary_registration else 'Select silkscreen fiducials to enable first-stage evaluation') +
                 ' · planar calibration is shared across products / 平面标定全局共用'
             )
             self._start_live_after_profile = not self._is_live
@@ -1546,8 +1615,8 @@ class CameraWindow(QWidget):
                 raise ValueError('Wait for camera tuning and SDK readback to finish before saving')
             if self._pcb_board is None or self._pcb_intrinsics is None:
                 raise ValueError('Load the matching PCB CAD and camera intrinsics first')
-            if self._pcb_sift_reference is None or self._pcb_anchor_recipe is None:
-                raise ValueError('Register probe pads and teach a SIFT reference before saving the production profile')
+            if self._pcb_primary_registration is None and (self._pcb_sift_reference is None or self._pcb_anchor_recipe is None):
+                raise ValueError('Select and test silkscreen fiducials before saving the production profile')
             sources = {
                 'cad': self._pcb_dxf_path,
                 'intrinsics': self._pcb_intrinsics.path,
@@ -1557,7 +1626,7 @@ class CameraWindow(QWidget):
                 'sift': self._pcb_sift_path or None,
             }
             with tempfile.TemporaryDirectory(prefix='pcb-production-profile-') as temporary:
-                if not sources['sift']:
+                if not sources['sift'] and self._pcb_sift_reference is not None:
                     sift_temp = Path(temporary) / 'sift-reference.npz'
                     self._pcb_sift_reference.save(sift_temp)
                     sources['sift'] = sift_temp
@@ -1566,7 +1635,7 @@ class CameraWindow(QWidget):
                 data = self._production_store().save(
                     name, identity, self._capabilities, self._native_frame_size,
                     self.pcb_layer_combo.currentText(), sources, self._pcb_anchor_recipe,
-                    overwrite=overwrite,
+                    overwrite=overwrite, primary_registration=self._pcb_primary_registration,
                     backtracking=(self._production_store().load(self._active_production_profile).get('backtracking')
                                   if self._active_production_profile else None))
             self._active_production_profile = data['name']
@@ -1574,12 +1643,14 @@ class CameraWindow(QWidget):
             self._refresh_production_profiles(data['name'])
             self._profile_assets = {key: str(self._production_store().asset_path(data['name'], key))
                                     for key in data['assets']}
-            self._pcb_sift_path = self._profile_assets['sift']
+            self._pcb_sift_path = self._profile_assets.get('sift','')
             self.production_profile_info.setText(f'{data["name"]} saved with camera settings and {len(data["assets"])} bundled assets')
             self._message(f'Production profile saved: {data["name"]}')
+            return True
         except Exception as exc:
             self.production_profile_info.setText(f'Production profile not saved: {exc}')
             self._message(f'Production profile save failed: {exc}')
+            return False
 
     def _save_profile_as(self):
         dialog = QInputDialog(self)
@@ -1846,6 +1917,12 @@ class CameraWindow(QWidget):
         self.close()
 
     def closeEvent(self, event):
+        if self.silkscreen_window is not None:
+            self.silkscreen_window.close()
+            if self.silkscreen_window is not None:
+                QTimer.singleShot(100, self.close)
+                event.ignore()
+                return
         if self.backtracking_window is not None:
             self.backtracking_window.close()
             if self.backtracking_window is not None:

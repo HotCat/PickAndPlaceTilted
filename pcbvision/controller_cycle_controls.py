@@ -1,7 +1,7 @@
 """Profile-scoped commissioning controls; no I/O is written by this widget."""
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (QWidget, QFormLayout, QComboBox, QCheckBox,
-                               QSpinBox, QLineEdit, QLabel, QPushButton)
+                               QSpinBox, QDoubleSpinBox, QLineEdit, QLabel, QPushButton)
 from .controller_settings import settings
 
 
@@ -25,6 +25,15 @@ class ControllerCycleControls(QWidget):
         help_text = QLabel('WebUI → Teach Program → Program Editing → Socket Network Debugging: TCP client, ASCII, custom framing OFF. Set this PC IP and port. Preload switches to Auto for an empty probe, restores Manual, and enables controller 20004 link-loss stop (500 ms). No motion or I/O is commanded by the probe.')
         help_text.setWordWrap(True)
         form.addRow(help_text)
+        self.planning_position_tolerance_mm = self.tolerance(.10)
+        self.planning_angle_tolerance_deg = self.tolerance(.15)
+        form.addRow('Pre-motion TCP drift tolerance (mm)', self.planning_position_tolerance_mm)
+        form.addRow('Pre-motion orientation drift tolerance (°)', self.planning_angle_tolerance_deg)
+        drift_help = QLabel('Allowed pose change from image planning to dispatch in resident Lua production. '
+                            'Saved in this production profile; preload after changing. Larger values can add '
+                            'alignment error. Fresh stationary capture and final arrival checks remain unchanged.')
+        drift_help.setWordWrap(True)
+        form.addRow(drift_help)
         self.enabled = QCheckBox('Enable configured vacuum output (wiring commissioned)')
         self.output_bank, self.input_bank = self.bank(), self.bank()
         self.output_channel, self.input_channel = self.number(0, 15, 0), self.number(0, 15, 0)
@@ -37,7 +46,7 @@ class ControllerCycleControls(QWidget):
                               ('Vacuum held logical value', self.confirmed_level), ('', self.ignore_confirmation),
                               ('Confirmation timeout (ms)', self.timeout_ms), ('Pickup dwell (ms)', self.dwell_ms)]:
             form.addRow(label, widget)
-        io_help = QLabel('Control box: 0–7 = DO0–DO7 / DI0–DI7; 8–15 = CO0–CO7 / CI0–CI7. Tool: 0–1. Prefer ordinary DO/DI. Match logical values to WebUI polarity and measured sensor state. Output disabled + confirmation ignored allows supervised motion testing without any vacuum I/O; secure the PCB manually. Ignoring confirmation alone does not disable output or add a wait. No vacuum OFF/release is sent at completion or cancellation; commission controller reset/stop output behavior separately.')
+        io_help = QLabel('Control box: 0–7 = DO0–DO7 / DI0–DI7; 8–15 = CO0–CO7 / CI0–CI7. Tool: 0–1. Prefer ordinary DO/DI. Match logical values to WebUI polarity and measured sensor state. Output disabled + confirmation ignored allows supervised motion testing without any vacuum I/O; secure the PCB manually. Ignoring confirmation alone does not disable output or add a wait. Only the separate Full cycle button commands vacuum OFF at seated arrival, using the inverse ON level. Other cycles, cancellation and Manual exit do not release vacuum; commission controller reset/stop output behavior separately.')
         io_help.setWordWrap(True)
         form.addRow(io_help)
         self.preload = QPushButton('Preload production Lua + route (no motion/I/O)')
@@ -48,11 +57,17 @@ class ControllerCycleControls(QWidget):
         self._loading = False
         for w in (self.mode, self.output_bank, self.input_bank, self.active_level, self.confirmed_level):
             w.currentIndexChanged.connect(self._changed)
-        for w in (self.port, self.socket_id, self.output_channel, self.input_channel, self.timeout_ms, self.dwell_ms):
+        for w in (self.port, self.socket_id, self.output_channel, self.input_channel, self.timeout_ms, self.dwell_ms,
+                  self.planning_position_tolerance_mm, self.planning_angle_tolerance_deg):
             w.valueChanged.connect(self._changed)
         for w in (self.enabled, self.ignore_confirmation):
             w.toggled.connect(self._changed)
         self.host.editingFinished.connect(self._changed)
+
+    @staticmethod
+    def tolerance(value):
+        w = QDoubleSpinBox(); w.setDecimals(2); w.setRange(.05, .50); w.setSingleStep(.01); w.setValue(value)
+        return w
 
     @staticmethod
     def number(lo, hi, value):
@@ -78,7 +93,9 @@ class ControllerCycleControls(QWidget):
         io = {k: getattr(self, k).value() for k in ('output_channel', 'input_channel', 'timeout_ms', 'dwell_ms')}
         io.update({k: getattr(self, k).currentIndex() for k in ('output_bank', 'input_bank', 'active_level', 'confirmed_level')})
         io.update(enabled=self.enabled.isChecked(), ignore_confirmation=self.ignore_confirmation.isChecked())
-        return settings(dict(host=self.host.text().strip(), port=self.port.value(), socket_id=self.socket_id.value(), vacuum=io))
+        return settings(dict(host=self.host.text().strip(), port=self.port.value(), socket_id=self.socket_id.value(), vacuum=io,
+                             planning_position_tolerance_mm=self.planning_position_tolerance_mm.value(),
+                             planning_angle_tolerance_deg=self.planning_angle_tolerance_deg.value()))
 
     def load(self, data):
         self._loading = True
@@ -86,6 +103,8 @@ class ControllerCycleControls(QWidget):
             cfg = settings(data.get('lua'))
             self.mode.setCurrentIndex(1 if data.get('execution_mode') == 'lua' else 0)
             self.host.setText(cfg['host']); self.port.setValue(cfg['port']); self.socket_id.setValue(cfg['socket_id'])
+            self.planning_position_tolerance_mm.setValue(cfg['planning_position_tolerance_mm'])
+            self.planning_angle_tolerance_deg.setValue(cfg['planning_angle_tolerance_deg'])
             for k, v in cfg['vacuum'].items():
                 w = getattr(self, k)
                 if isinstance(w, QCheckBox): w.setChecked(v)

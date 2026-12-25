@@ -11,11 +11,16 @@ import ipaddress
 import math
 import secrets
 import socket
+import sys
 import time
 import xmlrpc.client
 
 PROTOCOL = 1
 MAX_POINTS = 52
+# Conservative compatibility policy after repeated QX J6 speed alarms at a
+# yaw-to-translation blend. This is not a joint-dynamics or singularity check.
+# Ignore orientation capture noise up to the existing endpoint angle tolerance.
+BLEND_ORIENTATION_TOLERANCE_DEG = 0.15
 
 
 def settings(value):
@@ -31,6 +36,15 @@ def settings(value):
         raise ValueError('Lua TCP port must be 1024–65535 and WebUI Socket ID 0–3')
     io = value.get('vacuum') or {}
     result = dict(host=ip, port=port, socket_id=sid, vacuum={})
+    # Image-to-dispatch consistency budget, not the arrival tolerance or an
+    # allowance for moving-camera acquisition. Both processes validate it.
+    for key, default, lo, hi in [
+            ('planning_position_tolerance_mm', .10, .05, .50),
+            ('planning_angle_tolerance_deg', .15, .05, .50)]:
+        number = float(value.get(key, default))
+        if not math.isfinite(number) or not lo <= number <= hi:
+            raise ValueError(f'{key} must be between {lo} and {hi}')
+        result[key] = number
     for key, default, lo, hi in [('output_bank', 0, 0, 1), ('output_channel', 0, 0, 15),
                                 ('active_level', 1, 0, 1), ('input_bank', 0, 0, 1),
                                 ('input_channel', 0, 0, 15), ('confirmed_level', 1, 0, 1),
@@ -165,8 +179,9 @@ for i=1,count do
     for k=1,12 do p[k]=num(f[k+3],-100000,100000) end
     p[13]=num(f[16],0.01,100)
     p[14]=num(f[17],-1,25)
-    p[15]=integer(f[18],0,2)
+    p[15]=integer(f[18],0,3)
     if (i==count or p[15]~=0) and p[14]~=-1 then error("Endpoint/I/O must stop exactly") end
+    if p[15]==3 and enabled~=1 then error("Release requires enabled vacuum output") end
     if p[15]~=0 and enabled~=1 and ignore~=1 then error("Disabled vacuum requires explicit confirmation bypass") end
     points[i]=p
     send("POINT|"..nonce.."|"..i)
@@ -188,6 +203,10 @@ for i,p in ipairs(points) do
             if ib==0 then WaitDI(ic,confirm,timeout,0) else WaitToolDI(ic,confirm,timeout,0) end
         end
         if dwell>0 then WaitMs(dwell) end
+    elseif p[15]==3 then
+        -- Explicit placement action only, after blocking arrival. Never issue
+        -- release from abort, cancellation, probe or program-exit cleanup.
+        if ob==0 then SetDO(oc,1-level,0,0) else SetToolDO(oc,1-level,0,0) end
     end
 end
 send("DONE|"..nonce)
@@ -329,7 +348,7 @@ def preload(session, config):
     warm_name = 'pickplace_'+token[:12]+'_warm.lua'
     runtime = dict(config=cfg, token=token, path='/fruser/'+name,
                    warm_path='/fruser/'+warm_name,
-                   versions=[str(v) for v in versions[1:]], verified=False)
+                   versions=[str(v) for v in versions[1:]], verified=False, vacuum_release=True)
     # Explicit preload authorizes this persistent fail-stop setting. Do not
     # disable it again on exit; that could defeat another program's protection.
     try:
@@ -395,12 +414,13 @@ def public_runtime(session):
     return None if runtime is None else dict(verified=runtime['verified'], path=runtime['path'],
                                              versions=runtime['versions'], config=runtime['config'],
                                              protocol=runtime.get('protocol',1), recipe_id=runtime.get('recipe_id'),
-                                             cached_route_points=len(runtime.get('cached',[])))
+                                             cached_route_points=len(runtime.get('cached',[])),
+                                             vacuum_release=runtime.get('vacuum_release', False))
 
 
 def prepare_points(robot, state, points, plane, bounds, cfg, segment_limit_mm):
     """Validate an entire plan and resolve continuous IK without dispatching it."""
-    from .geometry import Plane, checked_sequence_target, check_current_plane_position, vector
+    from .geometry import Plane, checked_sequence_target, check_current_plane_position, vector, rotation
     from .worker import check
     import numpy as np
     limit = float(segment_limit_mm)
@@ -421,8 +441,10 @@ def prepare_points(robot, state, points, plane, bounds, cfg, segment_limit_mm):
         speed, blend, action = float(entry['speed']), float(entry.get('blend', -1)), entry.get('action', 0)
         if not math.isfinite(speed) or not 0 < speed <= 100 or not math.isfinite(blend) or not -1 <= blend <= 25:
             raise ValueError('Lua point speed/blend is outside supported limits')
-        if isinstance(action, bool) or action not in (0, 1, 2) or (action or index == len(points)-1) and blend != -1:
+        if isinstance(action, bool) or action not in (0, 1, 2, 3) or (action or index == len(points)-1) and blend != -1:
             raise ValueError('Lua endpoint and vacuum actions must be exact stops')
+        if action == 3 and not cfg['vacuum']['enabled']:
+            raise ValueError('Release requires enabled vacuum output')
         if action and not cfg['vacuum']['enabled'] and not cfg['vacuum']['ignore_confirmation']:
             raise ValueError('Disabled vacuum requires explicit confirmation bypass for supervised testing')
         # No per-point host IK calls after GO; this entire preflight happens
@@ -434,6 +456,19 @@ def prepare_points(robot, state, points, plane, bounds, cfg, segment_limit_mm):
         if p['blend'] >= 0:
             a = state['tcp'] if index == 0 else planned[index-1]['pose']
             b = planned[index+1]['pose']
+            # A blend straddles both segments. Stop at either side of a real
+            # orientation change, including the image-dependent route entry.
+            # Rotation matrices avoid treating RX +180/-180 as a full turn.
+            angles = []
+            for start, end in ((a, p['pose']), (p['pose'], b)):
+                relative = rotation(start[3:]).T @ rotation(end[3:])
+                angles.append(math.degrees(math.acos(float(np.clip((np.trace(relative)-1.)/2., -1., 1.)))))
+            if max(angles) > BLEND_ORIENTATION_TOLERANCE_DEG:
+                p['blend'] = -1.
+                print(f'Lua blend guard: point {index+1} uses exact stop; '
+                      f'incoming orientation={angles[0]:.4f} deg, outgoing orientation={angles[1]:.4f} deg '
+                      f'(threshold {BLEND_ORIENTATION_TOLERANCE_DEG:.2f} deg)', file=sys.stderr, flush=True)
+                continue
             p['blend'] = min(p['blend'], math.dist(a[:3], p['pose'][:3])*.25,
                              math.dist(b[:3], p['pose'][:3])*.25)
     return planned
@@ -454,6 +489,8 @@ def sequence(session, points, plane, bounds, expected_tcp, config, segment_limit
     expected = vector(expected_tcp, 6)
     if np.linalg.norm(expected[:3]-state['tcp'][:3]) > .05 or np.max(np.abs(rotation(expected[3:])-rotation(state['tcp'][3:]))) > .002:
         raise ValueError('TCP moved since Lua batch planning; acquire/plan again')
+    if any(p.get('action') == 3 for p in points) and not runtime.get('vacuum_release'):
+        raise ValueError('Preload updated Lua before vacuum release')
     planned = prepare_points(session.robot, state, points, plane, bounds, cfg, segment_limit_mm)
     latest = session.ready(motion=True)
     if (latest['tool'] != state['tool'] or latest['user'] != 0 or not latest['tcp_verified'] or

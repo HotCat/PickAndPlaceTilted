@@ -38,6 +38,27 @@ def point(pose, speed, blend=-1., action=0):
     return dict(pose=finite(pose, (6,)).tolist(), speed=float(speed), blend=float(blend), action=action)
 
 
+def placement_settings(context, cfg, checkpoint):
+    """Validate all taught destination prerequisites before a full cycle starts."""
+    from .fixture_teaching import validate_settings
+    teach = validate_settings(context.get('fixture_auto_calibration', {}))
+    checkpoint = validate_placement_checkpoint(checkpoint, context)
+    for key in ('seated', 'checkpoint'):
+        if teach[key] is None:
+            raise ValueError('Teach fixture seated Z and lifted checkpoint Z in PCB backtracking first')
+        validate_placement_checkpoint(teach[key], context)
+    if not normalize_settings(cfg)['vacuum']['enabled']:
+        raise ValueError('Full placement requires configured vacuum output enabled')
+    seated_z = float(teach['seated']['plane_xyz'][2])
+    checkpoint_z = float(checkpoint['plane_xyz'][2])
+    if abs(checkpoint_z-teach['checkpoint']['plane_xyz'][2]) > .1:
+        raise ValueError('Placement checkpoint Z differs from taught lifted Z; reteach the fixture heights/checkpoint')
+    if not .05 <= abs(checkpoint_z-seated_z) <= 100.:
+        raise ValueError('Fixture placement descent must be 0.05–100 mm')
+    return dict(seated_z_mm=seated_z, checkpoint_z_mm=checkpoint_z,
+                speed_percent=teach['speed_percent'])
+
+
 class ControllerCycleRunner(AlignmentRunner):
     def dispatch(self, config, points=None, *, limit=100., expected_state=None):
         started = self.clock()
@@ -131,6 +152,10 @@ class ControllerCycleRunner(AlignmentRunner):
             self.stage_report('Preloading receiver and probing actual controller APIs; no motion or I/O')
             live = self.dispatch(cfg)
             return dict(lua_runtime=live.get('lua_runtime'))
+        full_placement = mode == 'full'
+        placement = placement_settings(self.context, cfg, checkpoint) if full_placement else None
+        if full_placement:
+            mode = 'combined'
         if mode not in ('pickup', 'transport', 'combined'):
             raise ValueError('Unknown controller cycle mode')
         if not cfg['vacuum']['enabled'] and not cfg['vacuum']['ignore_confirmation']:
@@ -196,12 +221,37 @@ class ControllerCycleRunner(AlignmentRunner):
         self.dispatch(cfg, points, limit=max(100., limit), expected_state=state)
         result = dict(elapsed_seconds=time.monotonic()-start)
         if mode in ('transport', 'combined'):
-            self.stage_report('Secondary vision: fresh stationary checkpoint capture')
-            correction = self.correct_secondary_fixture(self.context['secondary_vision'], plan_only=True)
-            if not correction['skipped']:
-                state = correction['captured_state']
-                target = pose_at(state, correction['target_xyz'], correction['applied_yaw_deg'])
-                self.dispatch(cfg, [point(target, state['cartesian_speed_percent'])], limit=10., expected_state=state)
-            result['correction'] = correction
+            result['correction'] = self.run_secondary_correction(cfg)
+        if full_placement:
+            result['placement'] = self.place_and_retract(cfg, placement)
         result['elapsed_seconds'] = time.monotonic()-start
         return result
+
+
+    def run_secondary_correction(self, cfg):
+        self.stage_report('Secondary vision: fresh stationary checkpoint capture')
+        correction = self.correct_secondary_fixture(self.context['secondary_vision'], plan_only=True)
+        if not correction['skipped']:
+            state = correction['captured_state']
+            target = pose_at(state, correction['target_xyz'], correction['applied_yaw_deg'])
+            self.dispatch(cfg, [point(target, state['cartesian_speed_percent'])], limit=10., expected_state=state)
+        return correction
+
+    def place_and_retract(self, cfg, placement):
+        """Keep the corrected XY/yaw while seating and retracting along plane Z."""
+        state = self.state(motion=True, capture_height=False)
+        xyz, _yaw = robot_pose(state)
+        if abs(xyz[2]-placement['checkpoint_z_mm']) > .1:
+            raise ValueError('Corrected TCP is not at the taught checkpoint Z; placement not sent')
+        seated = xyz.copy()
+        seated[2] = placement['seated_z_mm']
+        lifted = xyz.copy()
+        lifted[2] = placement['checkpoint_z_mm']
+        # Keep the measured post-correction attitude, not the nominal route
+        # attitude. Both vertical targets are preflighted together before GO.
+        points = [point(pose_at(state, seated), placement['speed_percent'], action=3),
+                  point(pose_at(state, lifted), placement['speed_percent'], action=0)]
+        self.stage_report('Placement: descend at corrected XY/yaw → vacuum OFF at seated exact stop → retract to checkpoint Z')
+        self.dispatch(cfg, points, limit=100., expected_state=state)
+        return dict(seated_z_mm=float(seated[2]), checkpoint_z_mm=float(lifted[2]),
+                    corrected_xy=xyz[:2].tolist(), release_commanded=True)

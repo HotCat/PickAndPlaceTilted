@@ -796,15 +796,16 @@ def test_linear_motion_publishes_measured_feedback_for_camera_bridge():
     assert emitted[-1]['result']['stopped'] is True
 
 
-def test_coordinated_camera_move_sends_one_pose_with_xy_and_yaw():
+@pytest.mark.parametrize('target', [[3.,4.,0.], [18.,24.,0.]])
+def test_coordinated_camera_move_sends_one_pose_with_xy_and_yaw(target):
     from fr3_cartesian.geometry import rotate_about_axis
     session, plane, state, calls = fake_plane_move(0)
     orientation = rotate_about_axis(state['tcp'][3:], np.asarray(plane.basis)[:, 2], 4.)
-    result = session.move(asdict(plane), [3., 4., 0.], orientation, [[-100, 100]]*3, 3,
+    result = session.move(asdict(plane), target, orientation, [[-100, 100]]*3, 3,
                           rotation_step=4., coordinated_planar=True)
     assert len(calls) == 1
     pose, _ = calls[0]
-    np.testing.assert_allclose(pose[:3], plane.to_base([3., 4., 0.]))
+    np.testing.assert_allclose(pose[:3], plane.to_base(target))
     np.testing.assert_allclose(rotation(pose[3:]), rotation(orientation))
     np.testing.assert_allclose(result['tcp'], pose)
 
@@ -849,7 +850,8 @@ def test_reviewed_yaw_pivot_pose_rejects_outside_distance_or_orientation(distanc
 
 @pytest.mark.parametrize('target,yaw,coordinated', [
     ([3., 4., 1.], 4., True),  # changing capture Z
-    ([9., 9., 0.], 4., True),  # over the 10 mm camera cap
+    ([22., 22., 0.], 4., True),  # vector distance over the 30 mm camera cap
+    ([30.01, 0., 0.], 4., True),
     ([3., 4., 0.], 11., True), # over the 10 degree camera cap
     ([3., 4., 0.], 4., False), # manual rotation remains in place
     ([0., 0., 0.], 20.1, False), # manual rotation remains capped at 20 degrees

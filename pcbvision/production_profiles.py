@@ -85,7 +85,7 @@ class ProductionProfileStore:
                 raise ValueError(f'{key} asset must stay inside its production profile') from exc
             if check_assets and not path.is_file():
                 raise ValueError(f'Missing {key} asset in production profile: {path.name}')
-        if 'cad' not in assets or 'intrinsics' not in assets or 'anchors' not in assets or 'sift' not in assets:
+        if not {'cad', 'intrinsics'} <= assets.keys() or (not data.get('primary_registration') and not {'anchors','sift'} <= assets.keys()):
             raise ValueError('Production profile needs CAD, matching intrinsics, probe anchors and a SIFT reference')
         if 'planar_verification' in data:
             settings = data['planar_verification']
@@ -93,14 +93,28 @@ class ProductionProfileStore:
                 raise ValueError('Invalid planar verification settings in production profile')
             self._validate_planar_verification(settings.get('z_tolerance_mm', .5),
                                                settings.get('max_correction_mm', 2.))
+        if 'fixture_auto_calibration' in data:
+            from .fixture_teaching import validate_settings
+            validate_settings(data['fixture_auto_calibration'])
         if 'pick_place_cycle' in data:
             self._validate_pick_place_cycle(data['pick_place_cycle'])
         self.validate_return_travel_limit(data.get('return_travel_limit_mm', 100.))
-        anchor_path = self.directory(data['name']) / assets['anchors']
+        if data.get('primary_registration'):
+            primary = data['primary_registration']
+            if (not isinstance(primary, dict) or primary.get('schema') != 'pcbvision.silkscreen.v1'
+                    or not re.fullmatch(r'[0-9a-f]{64}', str(primary.get('cad_sha256', '')))):
+                raise ValueError('Production profile needs a silkscreen recipe bound to its main CAD')
+            if check_assets:
+                from .cad import load_board
+                from .silkscreen import validate_cad_recipe
+                cad_path = self.directory(data['name']) / assets['cad']
+                validate_cad_recipe(primary, cad_path, load_board(cad_path, data['board_layer']), data['board_layer'])
         if check_assets:
-            recipe = json.loads(anchor_path.read_text(encoding='utf-8'))
-            if recipe.get('schema') != 'pcbvision.probe_anchors.v1' or len(recipe.get('probe_anchors', [])) < 2:
-                raise ValueError('Production profile needs at least two saved probe-pad anchors')
+            if 'anchors' in assets:
+                anchor_path = self.directory(data['name']) / assets['anchors']
+                recipe = json.loads(anchor_path.read_text(encoding='utf-8'))
+                if recipe.get('schema') != 'pcbvision.probe_anchors.v1' or len(recipe.get('probe_anchors', [])) < 2:
+                    raise ValueError('Production profile needs at least two saved probe-pad anchors')
             if 'planar' in assets:
                 planar_path = self.directory(data['name']) / assets['planar']
                 planar = json.loads(planar_path.read_text(encoding='utf-8'))
@@ -284,7 +298,7 @@ class ProductionProfileStore:
         return data
 
     def save(self, name, camera_identity, parameters, image_size, board_layer, sources,
-             anchor_recipe, *, overwrite=False, backtracking=None):
+             anchor_recipe, *, overwrite=False, backtracking=None, primary_registration=None):
         """Copy current validated setup into profile-local files and manifest."""
         name = _normalized_name(name)
         target = self.directory(name)
@@ -299,6 +313,14 @@ class ProductionProfileStore:
         else:
             pickup_offset = existing_profile.get('pickup_offset')
             secondary_vision = existing_profile.get('secondary_vision')
+        if primary_registration is not None:
+            from .cad import load_board
+            from .silkscreen import validate_cad_recipe
+            source_cad = (sources or {}).get('cad')
+            if not source_cad:
+                raise ValueError('Select the main PCB CAD before saving OCR fiducials')
+            validate_cad_recipe(primary_registration, source_cad,
+                                load_board(source_cad, board_layer), board_layer)
         target.mkdir(parents=True, exist_ok=True)
 
         camera_store = self._camera_store(camera_identity)
@@ -352,7 +374,7 @@ class ProductionProfileStore:
             atomic_json(anchor_path, bundled_recipe)
             asset_map['anchors'] = str(anchor_path.relative_to(target))
 
-        if not {'cad', 'intrinsics', 'sift'} <= asset_map.keys() or 'anchors' not in asset_map:
+        if not {'cad', 'intrinsics'} <= asset_map.keys() or (not primary_registration and not {'sift','anchors'} <= asset_map.keys()):
             raise ValueError('Save matching CAD, camera intrinsics, SIFT reference and at least two probe anchors first')
         data = {
             'schema_version': 1,
@@ -363,6 +385,8 @@ class ProductionProfileStore:
             'camera_settings': camera_settings,
             'assets': asset_map,
         }
+        if primary_registration is not None:
+            data['primary_registration'] = primary_registration
         if backtracking is not None:
             # Geometry fingerprints are checked before teaching/alignment;
             # changed calibration keeps the record but requires reteaching.
@@ -375,11 +399,38 @@ class ProductionProfileStore:
             data['planar_verification'] = existing_profile['planar_verification']
         if 'pick_place_cycle' in existing_profile:
             data['pick_place_cycle'] = existing_profile['pick_place_cycle']
+        for key in ('fixture_auto_calibration', 'fixture_teaching_record'):
+            if key in existing_profile:
+                data[key] = existing_profile[key]
         if 'return_travel_limit_mm' in existing_profile:
             data['return_travel_limit_mm'] = existing_profile['return_travel_limit_mm']
         self.validate(data, check_assets=False)
         atomic_json(manifest, data)
         self.validate(data)
+        return data
+
+    def save_silkscreen(self, name, recipe, source):
+        """Save fiducial selections against the ONE production CAD asset.
+
+        A second DXF with a matching outline is insufficient: the secondary
+        detector also resolves exact pad handles/geometry on this same board.
+        Change the main CAD in production setup before teaching its fiducials.
+        """
+        from .cad import load_board
+        from .silkscreen import validate_cad_recipe
+        import hashlib
+        data = self.load(name)
+        cad_path = self.asset_path(name, 'cad')
+        if hashlib.sha256(Path(source).read_bytes()).digest() != hashlib.sha256(cad_path.read_bytes()).digest():
+            raise ValueError('Save the selected main PCB CAD to the production profile first; both vision stages use that same CAD')
+        board = load_board(cad_path, data['board_layer'])
+        validate_cad_recipe(recipe, cad_path, board, data['board_layer'])
+        data['primary_registration'] = recipe
+        # Keep secondary teaching records. Their independent fingerprint still
+        # checks CAD, intrinsics, planar calibration, camera settings and assets.
+        # Primary templates/offsets are retained but fail their fingerprint
+        # check until explicitly retaught with this new detector.
+        atomic_json(self.manifest_path(name), data)
         return data
 
     def save_backtracking(self, name, template):
@@ -419,13 +470,21 @@ class ProductionProfileStore:
         atomic_json(self.manifest_path(name), data)
         return data
 
-    def save_secondary_vision(self, name, baseline):
+    def save_fixture_teaching_settings(self, name, settings):
+        from .fixture_teaching import validate_settings
+        data = self.load(name)
+        data['fixture_auto_calibration'] = validate_settings(settings)
+        atomic_json(self.manifest_path(name), data)
+        return data
+
+    def save_secondary_vision(self, name, baseline, *, checkpoint=None, teaching_record=None):
         """Persist the PCB-in-fixture pose relative to the verified camera TCP."""
         from .backtracking import finite, validate_secondary_baseline
         data = self.load(name)
         from .cad import load_board
         board = load_board(self.asset_path(name, 'cad'), data['board_layer'])
-        context = {'fingerprint': baseline.get('fingerprint'),
+        context = {'fingerprint': (data.get('backtracking') or {}).get('fingerprint'),
+                   'secondary_fingerprint': baseline.get('fingerprint'),
                    'planar': {'plane_signature': baseline.get('plane_signature')},
                    'template': data.get('backtracking'), 'board': board}
         validate_secondary_baseline(baseline, context)
@@ -435,6 +494,18 @@ class ProductionProfileStore:
         finite(baseline['capture_tcp_base'], (6,))
         finite([baseline['capture_yaw_deg'], baseline['scale_px_per_mm'],
                 baseline['capture_z_mm'], baseline['angle_deg']], (4,))
+        if checkpoint is not None:
+            from .backtracking import validate_placement_checkpoint
+            validate_placement_checkpoint(checkpoint, context)
+            import numpy as np
+            if not np.allclose(checkpoint['tcp_base'], baseline['capture_tcp_base'], atol=1e-6, rtol=0):
+                raise ValueError('Automatic checkpoint and baseline must share the same measured TCP')
+            cycle = self._validate_pick_place_cycle(data.get('pick_place_cycle', {}))
+            cycle['placement_checkpoint'] = checkpoint
+            data['pick_place_cycle'] = cycle
+            data['fixture_teaching_record'] = teaching_record
         data['secondary_vision'] = baseline
+        # Commit the paired checkpoint and baseline in ONE atomic manifest write.
+        # A detection/save failure never replaces only half the previous pair.
         atomic_json(self.manifest_path(name), data)
         return data

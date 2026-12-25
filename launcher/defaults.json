@@ -168,6 +168,44 @@
       ],
       "values": {},
       "exclusive_module": "fr3_cartesian"
+    },
+    {
+      "id": "production-stress",
+      "instance_key": "production-stress",
+      "name": "PCB Production Stress Test / PCB 连续循环测试",
+      "description": "Integrated camera + FR3. Launch automatically aligns and returns home; one-click full Lua cycle and reverse-route return. Close Studio and Camera Preview first.",
+      "command": [
+        "{python}",
+        "-u",
+        "-m",
+        "pcbvision.production",
+        "--profile",
+        "{profile}"
+      ],
+      "cwd": "{repo}",
+      "python_paths": [
+        "{repo}",
+        "{repo}/fr3-cartesian"
+      ],
+      "environment": {
+        "WORKBENCH_MANAGED": "1"
+      },
+      "parameters": [
+        {
+          "key": "profile",
+          "label": "Production profile",
+          "type": "string",
+          "default": "H89A"
+        },
+        {
+          "key": "python",
+          "label": "Python interpreter",
+          "type": "path",
+          "default": "{repo}/.venv-camera/bin/python"
+        }
+      ],
+      "values": {},
+      "exclusive_module": "pcbvision.production"
     }
   ]
 }
