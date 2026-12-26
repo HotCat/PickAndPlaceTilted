@@ -196,3 +196,34 @@ def test_closing_lease_does_not_post_back_into_gui_thread(monkeypatch):
     assert lease.done.is_set() and window.lease is None
     lease.close.assert_not_called()
     window.close();app.processEvents()
+
+
+@pytest.mark.parametrize('source', ['button', 'escape', 'close'])
+def test_stop_records_ui_source_without_delaying_or_changing_stop(monkeypatch, source):
+    from PySide6.QtGui import QShortcut, QCloseEvent
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(ProductionProfileStore, 'list_profiles', lambda self: (['H89A'], []))
+    window = ProductionWindow({}, smoke=True)
+    robot = SimpleNamespace(initializing=False, init_timeout=Mock(), stop=Mock(),
+                            robot_link_snapshot=lambda: {}, close=Mock(), deleteLater=Mock())
+    window.robot = robot
+    job = StressJob('full')
+    window.job = job
+    try:
+        if source == 'button':
+            window.stop_button.click()
+            reason = 'STOP button activation'
+        elif source == 'escape':
+            next(s for s in window.findChildren(QShortcut) if s.key().toString() == 'Esc').activated.emit()
+            reason = 'Escape shortcut'
+        else:
+            event = QCloseEvent()
+            window.closeEvent(event)
+            assert not event.isAccepted()
+            reason = 'window close while job active'
+        robot.stop.assert_called_once_with(reason=f'Stress-test STOP ({reason})')
+        assert job.cancel.is_set() and window.held and not window.ready
+    finally:
+        window.job = None
+        window.close()
+        app.processEvents()

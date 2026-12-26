@@ -6,7 +6,7 @@ Fresh stationary feedback is still required for each image and completed batch.
 import math
 import time
 import numpy as np
-from .backtracking import (AlignmentRunner, finite, orientation_error, rpy_matrix,
+from .backtracking import (AlignmentRunner, VisionFrameMoved, finite, orientation_error, rpy_matrix,
                            robot_pose, wrapped, yaw_pivot_pose,
                            validate_placement_checkpoint, validate_secondary_baseline)
 from .robot_link_client import MotionNotAccepted
@@ -125,7 +125,33 @@ class ControllerCycleRunner(AlignmentRunner):
                 self.link.stop()
             raise
 
-    def observe(self, motion=False, *, partial=False, capture_height=True):
+    def observe(self, motion=False, *, partial=False, capture_height=True, secondary_baseline=None):
+        identity = self.state(motion, capture_height=capture_height)
+        for attempt in range(2):
+            # A rejected exposure has sent no motion. Bind both attempts to the
+            # same session/calibration, then reacquire rather than reuse its pose.
+            live = self.state(motion, capture_height=capture_height)
+            if any(live[key] != identity[key] for key in
+                   ('token', 'tool_signature', 'plane_signature')):
+                raise ValueError('Robot session or calibration changed before camera reacquisition')
+            self._wait_for_exposure_stability(motion, partial=partial,
+                                             capture_height=capture_height,
+                                             window=.2 if attempt == 0 else .4)
+            try:
+                return super().observe(motion, partial=partial, capture_height=capture_height,
+                                       secondary_baseline=secondary_baseline)
+            except VisionFrameMoved as exc:
+                if attempt or self.motion_in_flight:
+                    raise
+                # Only the typed, pre-correction feedback-drift rejection is
+                # retryable here. Do not suppress SIFT, camera, permission or
+                # ambiguous command failures, or widen the 0.05 mm / 0.1° gates.
+                self.check_cancel()
+                self.stage_report(f'{"Secondary" if partial else "Primary"} image discarded: {exc}. '
+                                  'No correction sent; checking 0.4 s of stationary feedback '
+                                  'and acquiring a new image (retry 1/1).')
+
+    def _wait_for_exposure_stability(self, motion, *, partial, capture_height, window, label=None):
         # A controller stop flag alone does not prove an exposure was stationary.
         # Require distinct feedback over a short bounded window only at image
         # boundaries, never an arbitrary dwell between motion instructions.
@@ -136,13 +162,18 @@ class ControllerCycleRunner(AlignmentRunner):
         while self.clock() < deadline:
             self.pause(.05)
             live = self.state(motion, capture_height=capture_height)
+            if any(live[key] != anchor[key] for key in
+                   ('token', 'tool_signature', 'plane_signature')):
+                raise ValueError('Robot session or calibration changed while waiting for camera exposure')
             p0, y0 = robot_pose(anchor); p1, y1 = robot_pose(live)
             if np.linalg.norm(p1-p0) > .025 or abs(wrapped(y1-y0)) > .05:
                 anchor, start = live, live['feedback_time']
-            elif live['feedback_time']-start >= .2:
-                self.stage_report(f'{"Secondary" if partial else "Primary"} exposure stability: '
+            elif live['feedback_time']-start >= window:
+                self.stage_report(f'{label or ("Secondary exposure" if partial else "Primary exposure")} stability: '
                                   f'{self.clock()-started:.3f} s')
-                return super().observe(motion, partial=partial, capture_height=capture_height)
+                return
+        if label:
+            raise ValueError(f'TCP did not stabilize for {label.lower()} within 3 seconds; no recovery move sent')
         raise ValueError('TCP did not stabilize for camera exposure within 3 seconds; no image correction sent')
 
     def run_cycle(self, mode, cfg, descent, route, speed, limit, checkpoint):

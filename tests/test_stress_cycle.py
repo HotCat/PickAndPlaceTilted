@@ -112,3 +112,107 @@ def test_return_path_limit_rejection_does_not_rearm_cycle(monkeypatch):
     r.return_home=reject
     with pytest.raises(ValueError,match='Home return segment'):r.full_cycle()
     assert s.stops==1 and not r.recovered_home
+
+
+@pytest.mark.parametrize('failures', [1, 2])
+def test_secondary_observation_drift_retries_before_any_correction_or_release(monkeypatch, failures):
+    r, s, calls, active = stress_scene(monkeypatch)
+    r.prepare()
+    home = s.state()['tcp']
+    secondary_images = []
+    def detector(frame, *args, **kwargs):
+        if kwargs.get('partial'):
+            secondary_images.append(frame)
+            if len(secondary_images) <= failures:
+                s.tcp[0] += .0646
+        return frame
+    monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose', detector)
+    def correction(*args, **kwargs):
+        r.observe(motion=True, partial=True, capture_height=False)
+        return dict(skipped=True)
+    r.correct_secondary_fixture = correction
+    if failures == 2:
+        with pytest.raises(ValueError, match='during registration.*Returned to initial vision position'):
+            r.full_cycle()
+        assert r.recovered_home and r.pcb_may_be_held
+        phases = [d for a, d in calls if a == 'lua-phase']
+        assert len(phases) == 2  # Pickup/carry then home; no correction/placement.
+        assert all(p['action'] != 3 for d in phases for p in d['points'])
+    else:
+        r.full_cycle()
+        assert not r.recovered_home and not r.pcb_may_be_held
+        assert sum(p['action'] == 3 for a, d in calls if a == 'lua-phase' for p in d['points']) == 1
+    assert len(secondary_images) == 2 and secondary_images[0] is not secondary_images[1]
+    assert s.state()['tcp'] == pytest.approx(home)
+    assert active[0] and not s.stops and all(a != 'lua-end' for a, _ in calls)
+
+
+def test_unsent_placement_drift_returns_home_without_descending_or_releasing(monkeypatch):
+    from pcbvision.robot_link_client import ProductionPlanStale
+    r, s, calls, active = stress_scene(monkeypatch)
+    r.prepare()
+    home = s.state()['tcp']
+    stages = []
+    r.stage_report = stages.append
+    def correction(*args, **kwargs):
+        state = r.state(motion=True, capture_height=False)
+        return dict(skipped=False, captured_state=state,
+                    target_xyz=[.8, .1, 50.], applied_yaw_deg=1.75)
+    r.correct_secondary_fixture = correction
+    original = r.request
+    rejected = []
+    def request(action, **options):
+        if action == 'lua-phase' and any(p['action'] == 3 for p in options['points']):
+            rejected.append(options)
+            s.tcp[0] += .1013  # Drift rejected before the placement GO.
+            raise ProductionPlanStale('TCP moved during production preflight; acquire again')
+        return original(action, **options)
+    r.request = request
+    with pytest.raises(ValueError, match='Returned to initial vision position'):
+        r.full_cycle()
+    assert len(rejected) == 1  # Never replay seating with stale alignment.
+    assert r.placement_plan_rejected and r.recovered_home and r.pcb_may_be_held
+    assert r.vision_stage is None  # This is not a failed camera exposure.
+    assert s.state()['tcp'] == pytest.approx(home)
+    phases = [d for a, d in calls if a == 'lua-phase']
+    assert len(phases) == 3  # Pickup/carry, completed correction, reviewed home.
+    assert phases[1]['points'][0]['pose'][0] == pytest.approx(.8)
+    assert all(p['action'] != 3 for phase in phases for p in phase['points'])
+    assert all(p['action'] == 0 for p in phases[-1]['points'])
+    assert active[0] and s.stops == 0 and all(a != 'lua-end' for a, _ in calls)
+    assert any('Recovery planning stability' in stage for stage in stages)
+
+
+@pytest.mark.parametrize('failure', ['untyped', 'uncertain', 'cancelled', 'never_stable'])
+def test_placement_recovery_never_guesses_motion_acceptance_or_ignores_cancel(monkeypatch, failure):
+    from pcbvision.robot_link_client import ProductionPlanStale
+    r, s, calls, active = stress_scene(monkeypatch)
+    r.prepare()
+    original = r.request
+    def request(action, **options):
+        if action == 'lua-phase' and any(p['action'] == 3 for p in options['points']):
+            if failure == 'untyped':
+                raise ValueError('TCP moved during production preflight; acquire again')
+            if failure == 'uncertain':
+                r.motion_in_flight = True
+                raise TimeoutError('Placement GO response lost')
+            if failure == 'cancelled':
+                r.cancel.set()
+            if failure == 'never_stable':
+                base = s.state
+                def drifting():
+                    s.tcp[0] += .03
+                    return base()
+                s.state = drifting
+            raise ProductionPlanStale('Placement not sent')
+        return original(action, **options)
+    r.request = request
+    with pytest.raises((ValueError, RuntimeError, TimeoutError)):
+        r.full_cycle()
+    assert not r.recovered_home and r.pcb_may_be_held
+    assert sum(a == 'lua-phase' for a, _ in calls) == 1  # Only pickup/carry.
+    if failure in ('untyped', 'cancelled'):
+        assert calls[-1][0] == 'lua-end' and not active[0] and s.stops == 0
+    else:
+        assert s.stops == 1
+    assert all(p['action'] != 3 for a, d in calls if a == 'lua-phase' for p in d['points'])

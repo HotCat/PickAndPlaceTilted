@@ -117,12 +117,35 @@ class SIFTReference:
         result.validate_board(board)
         return result
 
-    def estimate(self, image, board, *, min_coverage=.2):
+    def estimate(self, image, board, *, min_coverage=.2, max_dimension=960, search_mask=None):
         self.validate_board(board)
-        factor = min(1., 960. / max(image.shape))
+        started = time.perf_counter()
+        if not 320 <= max_dimension <= 4096:
+            raise ValueError('SIFT search dimension must be between 320 and 4096 pixels')
+        factor = min(1., float(max_dimension) / max(image.shape))
         search = (cv2.resize(image, (round(image.shape[1] * factor), round(image.shape[0] * factor)),
                              interpolation=cv2.INTER_AREA) if factor < 1. else image)
-        keypoints, descriptors = cv2.SIFT_create(nfeatures=1600).detectAndCompute(search, None)
+        origin = np.zeros(2)
+        mask = None
+        mask_fraction = 1.
+        # A mask alone does not avoid building SIFT's full-image pyramid. Crop
+        # its bounding box too, with a descriptor halo, then restore native
+        # UNDISTORTED coordinates before RANSAC/refinement. Keep the full-frame
+        # resize grid so ROI location cannot introduce a new sampling phase.
+        if search_mask is not None:
+            search_mask = np.asarray(search_mask)
+            if search_mask.shape != image.shape or search_mask.dtype != np.uint8:
+                raise ValueError('SIFT mask must be a native-size uint8 image')
+            mask = cv2.resize(search_mask, search.shape[::-1], interpolation=cv2.INTER_NEAREST)
+            mask_fraction = float(np.count_nonzero(mask) / mask.size)
+            x, y, w, h = cv2.boundingRect(mask)
+            if not w or not h:
+                raise ValueError('SIFT search mask has no visible PCB region')
+            x0, y0 = max(0, x-32), max(0, y-32)
+            x1, y1 = min(search.shape[1], x+w+32), min(search.shape[0], y+h+32)
+            origin = np.array([x0, y0], dtype=float)
+            search, mask = search[y0:y1, x0:x1], mask[y0:y1, x0:x1]
+        keypoints, descriptors = cv2.SIFT_create(nfeatures=1600).detectAndCompute(search, mask)
         if descriptors is None or len(keypoints) < 12:
             raise ValueError("Too little target image texture for SIFT")
         pairs = cv2.BFMatcher().knnMatch(self.descriptors, descriptors, k=2)
@@ -137,7 +160,7 @@ class SIFTReference:
         if len(unique) < 12:
             raise ValueError("Fewer than 12 distinct SIFT matches")
         source = np.float32([self.points[m.queryIdx] for m in unique])
-        target = np.float32([keypoints[m.trainIdx].pt for m in unique]) / factor
+        target = ((np.float32([keypoints[m.trainIdx].pt for m in unique]) + origin) / factor).astype(np.float32)
         transform, inliers = cv2.estimateAffinePartial2D(source, target, method=cv2.RANSAC,
                                                       ransacReprojThreshold=3., maxIters=3000)
         if transform is None or inliers is None:
@@ -167,7 +190,11 @@ class SIFTReference:
         rms = float(np.sqrt(np.mean(np.sum((project(source[inliers], transform) - target[inliers])**2, axis=1))))
         return matrix, {"sift_matches": len(unique), "sift_inliers": count, "sift_rms_px": rms,
                         "sift_inlier_ratio": count / len(unique),
-                        "sift_search_scale": factor}
+                        "sift_search_scale": factor,
+                        "sift_search_size": [int(search.shape[1]), int(search.shape[0])],
+                        "sift_roi_origin_px": (origin / factor).tolist(),
+                        "sift_mask_fraction": mask_fraction,
+                        "sift_ms": (time.perf_counter()-started)*1000.}
 
 
 def circle_candidates(image):

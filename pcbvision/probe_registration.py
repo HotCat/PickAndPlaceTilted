@@ -3,10 +3,53 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+from functools import lru_cache
+import time
 
 from tools.align_pcb_cad import _local_circle_center, fit_similarity
 
 from .pose_estimation import draw_pose_overlay, pose_from_matrix
+from .registration import project
+
+
+def secondary_search_mask(shape, board, baseline_matrix):
+    """A speed hint, not a constraint on the valid correction workspace.
+
+    Project the taught fixture's CAD into undistorted pixels. Expand the PCB
+    hull for 3 mm translation, 10 degree rotation and 5% scale change. Larger
+    displacement or a stale visual hint can still use a full-frame high-res
+    fallback; robot travel and calibration guards remain downstream.
+    """
+    matrix = np.asarray(baseline_matrix, dtype=float)
+    if matrix.shape != (2, 3) or not np.isfinite(matrix).all():
+        raise ValueError('Secondary search hint must be a finite 2 by 3 matrix')
+    scale = float(np.linalg.norm(matrix[:, 0]))
+    if scale <= 0:
+        raise ValueError('Secondary search hint has invalid scale')
+    points = project(np.concatenate(board.outline), matrix)
+    center = project(np.asarray([board.size / 2]), matrix)[0]
+    return _cached_secondary_mask(tuple(shape), tuple(map(tuple, points)), tuple(center), scale)
+
+
+@lru_cache(maxsize=4)
+def _cached_secondary_mask(shape, polygon, center, scale):
+    # Cache only geometry-derived masks, never camera frames or registration
+    # results. A changed profile, baseline, CAD or native size gets a new key.
+    points = np.asarray(polygon)
+    radius = float(np.max(np.linalg.norm(points-center, axis=1)))
+    margin = int(np.ceil(3.*scale + 2.*radius*np.sin(np.deg2rad(5.)) + .05*radius + 16.))
+    # Fill on a padded canvas first: a partially offscreen board must retain
+    # its near-frame search margin even if its nominal polygon is offscreen.
+    height, width = shape
+    margin = min(margin, max(width, height))
+    mask = np.zeros((height+2*margin, width+2*margin), np.uint8)
+    hull = cv2.convexHull(np.float32(points + margin))
+    cv2.fillConvexPoly(mask, np.rint(hull).astype(np.int32), 255)
+    # Distance-transform dilation avoids a huge morphology kernel at 5 MP.
+    expanded = cv2.distanceTransform(255-mask, cv2.DIST_L2, 3) <= margin
+    result = expanded[margin:margin+height, margin:margin+width].astype(np.uint8)*255
+    result.setflags(write=False)
+    return result
 
 
 def _probe_features(board, recipe):
@@ -35,12 +78,13 @@ def _probe_features(board, recipe):
     return features
 
 
-def estimate_probe_pose(frame, board, intrinsics, reference, recipe, *, partial=False):
+def estimate_probe_pose(frame, board, intrinsics, reference, recipe, *, partial=False, baseline_matrix=None):
     """Estimate center and angle using only saved probe pads and SIFT texture.
 
     Fixture holes remain visualization-only. A fresh frame is undistorted
     before SIFT and local circle refinement, matching the training workflow.
     """
+    started = time.perf_counter()
     if intrinsics is None:
         raise ValueError('Select camera intrinsics in the production profile')
     if reference is None:
@@ -52,7 +96,26 @@ def estimate_probe_pose(frame, board, intrinsics, reference, recipe, *, partial=
     # coverage threshold for initial pickup localization; secondary fixture
     # matching accepts a smaller spatial footprint but retains SIFT's inlier,
     # consensus and distinct-feature requirements.
-    matrix, sift_info = reference.estimate(gray, board, min_coverage=.08 if partial else .2)
+    if partial:
+        mask = secondary_search_mask(gray.shape, board, baseline_matrix) if baseline_matrix is not None else None
+        try:
+            matrix, sift_info = reference.estimate(gray, board, min_coverage=.08,
+                                                 max_dimension=1600, search_mask=mask)
+            sift_info['sift_search_mode'] = 'secondary masked 1600' if mask is not None else 'secondary full 1600'
+        except ValueError as exc:
+            if mask is None:
+                raise
+            # Do not accept a weak ROI pose or loosen its gates. Retry the same
+            # native exposure with a wider search; normal capture-drift checks
+            # still reject a result if processing outlives stationary feedback.
+            try:
+                matrix, sift_info = reference.estimate(gray, board, min_coverage=.08, max_dimension=1600)
+            except ValueError as full_error:
+                raise ValueError(f'Secondary high-resolution matching failed: masked search: {exc}; '
+                                 f'full-frame search: {full_error}') from full_error
+            sift_info.update(sift_search_mode='secondary full 1600 fallback', sift_roi_rejection=str(exc))
+    else:
+        matrix, sift_info = reference.estimate(gray, board, min_coverage=.2)
     scale = float(np.linalg.norm(matrix[:, 0]))
     cad_points = np.asarray([feature.center for feature in features], dtype=np.float64)
     image_points = []
@@ -76,4 +139,5 @@ def estimate_probe_pose(frame, board, intrinsics, reference, recipe, *, partial=
     }
     result = pose_from_matrix(image, board, cad_to_image, diagnostics)
     result['overlay'] = draw_pose_overlay(image, board, result)
+    result['diagnostics']['registration_ms'] = (time.perf_counter()-started)*1000.
     return result

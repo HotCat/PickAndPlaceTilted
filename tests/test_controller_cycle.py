@@ -296,3 +296,105 @@ def test_secondary_failure_never_dispatches_release(monkeypatch):
     with pytest.raises(ValueError,match='secondary failed'):
         r.run_cycle('full',settings({'vacuum':{'enabled':True}}),-12,[],60,100,checkpoint)
     assert len(calls)==1 and all(p['action']!=3 for p in calls[0])
+
+
+@pytest.mark.parametrize('phase', ['exposure', 'registration'])
+@pytest.mark.parametrize('failures', [1, 2])
+def test_camera_drift_recaptures_once_without_relaxing_guard(monkeypatch, phase, failures):
+    from pcbvision.backtracking import VisionFrameMoved
+    r, s, commands = runner_scene(monkeypatch)
+    captures, estimates, stages = [], [], []
+    r.stage_report = stages.append
+    original = s.state
+    def state():
+        value = original()
+        value['feedback_time'] = s.clock()
+        return value
+    s.state = state
+    def capture():
+        captures.append(s.clock())
+        frame = s.image()
+        if phase == 'exposure' and len(captures) <= failures:
+            s.tcp[0] += .0646  # Measured rejection, still above the 0.05 mm gate.
+        return frame
+    def detector(frame, *args, **kwargs):
+        estimates.append(frame)
+        if phase == 'registration' and len(captures) <= failures:
+            s.tcp[0] += .0646
+        return frame
+    r.capture = capture
+    monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose', detector)
+    if failures == 2:
+        with pytest.raises(VisionFrameMoved, match=f'during camera {phase}' if phase == 'exposure' else 'during registration'):
+            r.observe(motion=True, partial=True)
+    else:
+        result, current = r.observe(motion=True, partial=True)
+        assert result is estimates[-1]
+        assert current['tcp'][0] == pytest.approx(.0646)
+    assert len(captures) == 2 and captures[1]-captures[0] >= .4
+    assert sum('retry 1/1' in stage for stage in stages) == 1
+    assert not commands and not s.commands and not s.stops
+
+
+@pytest.mark.parametrize('failure', ['detector', 'session', 'cancel', 'permission'])
+def test_camera_reacquisition_does_not_retry_other_failures(monkeypatch, failure):
+    r, s, commands = runner_scene(monkeypatch)
+    captures = []
+    base = s.state
+    def state():
+        result = base()
+        if captures and failure == 'session':
+            result['token'] = 'changed-session'
+        if captures and failure == 'permission':
+            result['motion_ready'] = False
+        return result
+    s.state = state
+    r.token = 'session'
+    def capture():
+        captures.append(1)
+        if failure == 'cancel':
+            r.cancel.set()
+        return s.image()
+    r.capture = capture
+    def detector(*args, **kwargs):
+        raise ValueError('SIFT match consensus is too weak')
+    monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose', detector)
+    with pytest.raises(ValueError):
+        r.observe(motion=True, partial=True)
+    assert len(captures) == 1 and not commands and not s.commands
+
+
+def test_camera_stability_requires_distinct_feedback_and_has_a_deadline(monkeypatch):
+    r, s, commands = runner_scene(monkeypatch)
+    base = s.state
+    def state():
+        value = base()
+        value['feedback_time'] = 100.
+        return value
+    s.state = state
+    r.capture = lambda: pytest.fail('Repeated timestamps do not prove a stable exposure')
+    with pytest.raises(ValueError, match='did not stabilize'):
+        r.observe(partial=True)
+    assert 3. <= s.clock() < 3.1 and not commands
+
+
+def test_camera_retry_rechecks_identity_even_without_initial_token(monkeypatch):
+    from pcbvision.backtracking import VisionFrameMoved
+    r, s, commands = runner_scene(monkeypatch)
+    base = s.state
+    changed = [False]
+    def state():
+        value = base()
+        if changed[0]:
+            value['token'] = 'new-session'
+        return value
+    s.state = state
+    captures = []
+    def capture():
+        captures.append(1)
+        changed[0] = True
+        raise VisionFrameMoved('Robot moved during camera exposure')
+    r.capture = capture
+    with pytest.raises(ValueError, match='session or calibration changed'):
+        r.observe(partial=True)
+    assert len(captures) == 1 and not commands

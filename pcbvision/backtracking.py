@@ -27,6 +27,15 @@ from .robot_link_client import MotionNotAccepted
 RELATIVE_Z_TRACKING_XY_MM = .25
 
 
+class VisionFrameMoved(ValueError):
+    """Discard an observation whose TCP feedback changed before planning.
+
+    No correction has been generated or sent at this point. A controller-cycle
+    caller may recheck stationary ownership and acquire a new image; generic
+    detector, session and command failures must not take that retry path.
+    """
+
+
 def rotation(degrees):
     a = math.radians(float(degrees))
     return np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
@@ -421,7 +430,7 @@ class AlignmentRunner:
                        motion=motion, token=self.token, tool=self.tool)
         return state
 
-    def observe(self, motion=False, *, partial=False, capture_height=True):
+    def observe(self, motion=False, *, partial=False, capture_height=True, secondary_baseline=None):
         from .probe_registration import estimate_probe_pose
         started = self.clock()
         before = self.state(motion, capture_height=capture_height)
@@ -430,7 +439,7 @@ class AlignmentRunner:
         captured_at = self.clock()
         p0, y0 = robot_pose(before); p1, y1 = robot_pose(after)
         if np.linalg.norm(p1-p0) > .05 or abs(wrapped(y1-y0)) > .1:
-            raise ValueError(f'Robot moved during camera exposure; discard this frame (TCP delta {np.linalg.norm(p1-p0):.4f} mm, yaw {abs(wrapped(y1-y0)):.4f}°, feedback interval {after["feedback_time"]-before["feedback_time"]:.3f} s)')
+            raise VisionFrameMoved(f'Robot moved during camera exposure; discard this frame (TCP delta {np.linalg.norm(p1-p0):.4f} mm, yaw {abs(wrapped(y1-y0)):.4f}°, feedback interval {after["feedback_time"]-before["feedback_time"]:.3f} s)')
         # Both stages use the exact same BoardModel from assets/cad. Only the
         # image evidence changes: full-view OCR for pickup, partial-view texture
         # and pad refinement for the carried PCB. Never silently fall back from
@@ -441,8 +450,11 @@ class AlignmentRunner:
             result = estimate_silkscreen_pose(
                 frame, self.context['board'], self.context['intrinsics'], primary)
         else:
+            options = dict(partial=partial)
+            if partial and secondary_baseline is not None:
+                options['baseline_matrix'] = secondary_baseline['matrix']
             result = estimate_probe_pose(frame, self.context['board'], self.context['intrinsics'],
-                                        self.context['reference'], self.context['recipe'], partial=partial)
+                                        self.context['reference'], self.context['recipe'], **options)
         registered_at = self.clock()
         # Registration can take longer than exposure. Recheck before reporting
         # convergence as well as before movement: a stale image must never
@@ -450,7 +462,7 @@ class AlignmentRunner:
         measured = self.state(motion, capture_height=capture_height)
         p2, y2 = robot_pose(measured)
         if np.linalg.norm(p2-p1) > .05 or abs(wrapped(y2-y1)) > .1:
-            raise ValueError('Robot moved during registration; discard this image result '
+            raise VisionFrameMoved('Robot moved during registration; discard this image result '
                              f'(TCP delta {np.linalg.norm(p2-p1):.4f} mm / 0.0500 mm, '
                              f'yaw {abs(wrapped(y2-y1)):.4f}° / 0.1000°, '
                              f'feedback interval {measured["feedback_time"]-after["feedback_time"]:.3f} s)')
@@ -505,7 +517,8 @@ class AlignmentRunner:
         required = {'coordinated_xy_yaw', 'motion_outcomes'}
         if not required.issubset(state.get('camera_motion_capabilities') or []):
             raise ValueError('Restart FR3/Cartesian Studio for coordinated secondary correction, then reconnect')
-        result, captured = self.observe(motion=True, partial=True, capture_height=False)
+        result, captured = self.observe(motion=True, partial=True, capture_height=False,
+                                        secondary_baseline=baseline)
         current_xyz, current_yaw = robot_pose(captured)
         scales = finite([result['scale_px_per_mm'], baseline['scale_px_per_mm']], (2,))
         if np.any(scales <= 0.) or abs(scales[0]/scales[1]-1.) > .05:

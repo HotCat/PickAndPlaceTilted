@@ -11,6 +11,7 @@ from .backtracking import (orientation_error, validate_placement_checkpoint,
 from .controller_cycle import placement_settings, point, pose_at
 from .controller_settings import settings
 from .resident_cycle import ResidentCycleRunner, route_recipe
+from .robot_link_client import ProductionPlanStale
 
 
 class StressCycleRunner(ResidentCycleRunner):
@@ -20,6 +21,7 @@ class StressCycleRunner(ResidentCycleRunner):
         self.return_anchor = None
         self.recovered_home = False
         self.pcb_may_be_held = False
+        self.placement_plan_rejected = False
 
     def configure(self):
         cycle = self.context['cycle_settings']
@@ -78,12 +80,35 @@ class StressCycleRunner(ResidentCycleRunner):
         self.vision_stage = None
         return result
 
+    def place_and_retract(self, cfg, placement):
+        self.placement_plan_rejected = False
+        try:
+            return super().place_and_retract(cfg, placement)
+        except ProductionPlanStale:
+            # This typed rejection proves no GO was sent for the entire
+            # seat/release/retract batch. The previous correction completed at
+            # checkpoint height, so returning with the PCB held is admissible.
+            # Never infer this from an error string, timeout or failed endpoint:
+            # those may follow descent/release and require manual recovery.
+            self.placement_plan_rejected = True
+            raise
+
     def recover_idle_failure(self):
-        if self.cancel.is_set() or self.vision_stage not in ('primary', 'secondary'):
+        if self.cancel.is_set() or (self.vision_stage not in ('primary', 'secondary')
+                                   and not self.placement_plan_rejected):
             # Cancellation is never a request for a further return movement.
             return super().recover_idle_failure()
-        self.stage_report(f'{self.vision_stage.capitalize()} vision failed; returning home through the reviewed path')
-        self.return_home(from_checkpoint=self.vision_stage == 'secondary')
+        if self.placement_plan_rejected:
+            self.stage_report('Placement plan rejected before descent or vacuum release; '
+                              'waiting for stable feedback before returning home with vacuum unchanged.')
+            # A new home plan must not immediately use the same drifting
+            # feedback that invalidated the placement plan. Keep the bounded
+            # stationary check and normal home preflight/clearance limits.
+            self._wait_for_exposure_stability(True, partial=True, capture_height=False,
+                                             window=.4, label='Recovery planning')
+        else:
+            self.stage_report(f'{self.vision_stage.capitalize()} vision failed; returning home through the reviewed path')
+        self.return_home(from_checkpoint=self.placement_plan_rejected or self.vision_stage == 'secondary')
         self.recovered_home = True
         return ('Returned to initial vision position; Lua remains running, connection retained. '
                 + ('Vacuum unchanged; unload the held PCB and acknowledge nozzle empty before another pickup.'
@@ -132,6 +157,7 @@ class StressCycleRunner(ResidentCycleRunner):
         self.recovered_home = False
         self.return_anchor = None
         self.vision_stage = None
+        self.placement_plan_rejected = False
         self.configure()
         started = time.monotonic()
         result = self.run_cycle('full', self.cfg, self.descent, self.carry_route,

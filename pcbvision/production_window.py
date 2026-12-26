@@ -69,6 +69,10 @@ class StressJob(QThread):
         diagnostics = measurement.get('diagnostics') or {}
         suffix = (f" · SIFT inliers={diagnostics['sift_inliers']}/{diagnostics['sift_matches']}"
                   if 'sift_inliers' in diagnostics and 'sift_matches' in diagnostics else '')
+        if 'sift_search_mode' in diagnostics:
+            suffix += (f" · {diagnostics['sift_search_mode']}"
+                       f" · search={diagnostics['sift_search_size']} px"
+                       f" · SIFT={diagnostics['sift_ms']:.1f} ms")
         self.progress.emit(f"{measurement.get('label', 'Vision')}: center error "
                            f"{measurement['center_error_mm']:.4f} mm, yaw error "
                            f"{measurement['angle_error_deg']:.4f}°{suffix}")
@@ -192,8 +196,9 @@ class ProductionWindow(QWidget):
         self.run_button.clicked.connect(lambda: self.start_job('full'))
         self.empty_button.clicked.connect(self.acknowledge_empty)
         self.end_button.clicked.connect(lambda: self.start_job('end'))
-        self.stop_button.clicked.connect(self.stop)
-        QShortcut(QKeySequence('Escape'), self, activated=self.stop)
+        self.stop_button.clicked.connect(lambda: self.stop(source='STOP button activation'))
+        QShortcut(QKeySequence('Escape'), self,
+                  activated=lambda: self.stop(source='Escape shortcut'))
         self.profiles.currentIndexChanged.connect(lambda: self.initialize())
         self.poll_timer = QTimer(self)
         self.poll_timer.setInterval(250)
@@ -432,7 +437,7 @@ class ProductionWindow(QWidget):
         self.stage(message)
         self.refresh()
 
-    def stop(self):
+    def stop(self, *, source='programmatic request'):
         self.initializing = self.ready = False
         self.startup_timer.stop()
         if self.job:
@@ -442,7 +447,9 @@ class ProductionWindow(QWidget):
         if self.robot:
             self.robot.initializing = False
             self.robot.init_timeout.stop()
-            self.robot.stop(reason='Stress-test STOP')
+            # Keep the stop immediate; identify its caller in the existing
+            # reason log instead of conflating UI requests with controller faults.
+            self.robot.stop(reason=f'Stress-test STOP ({source})')
         self.stage('STOP requested. No automatic home return. Inspect the cell before reinitializing; vacuum unchanged by this app.')
         self.refresh()
 
@@ -458,7 +465,7 @@ class ProductionWindow(QWidget):
     def closeEvent(self, event):
         self.closing = True
         if self.job:
-            self.stop()
+            self.stop(source='window close while job active')
             event.ignore()
             return
         self.poll_timer.stop()

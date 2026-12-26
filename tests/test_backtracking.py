@@ -1171,3 +1171,18 @@ def test_combined_cancelled_displacements_are_noop(monkeypatch):
     result = s.runner(monkeypatch).align_and_apply_pickup_offset(offset)
     assert result['skipped'] and not result['post_checked'] and result['steps'] == 0
     assert not s.commands and s.stops == 0
+
+
+def test_secondary_correction_passes_validated_baseline_hint_to_detector(monkeypatch):
+    s = Scene()
+    baseline = secondary_baseline(s)
+    modes = []
+    def detector(frame, *args, **kwargs):
+        modes.append(kwargs)
+        return frame
+    monkeypatch.setattr('pcbvision.probe_registration.estimate_probe_pose', detector)
+    runner = AlignmentRunner(s.context, s, s.image, clock=s.clock, pause=s.sleep)
+    runner.correct_secondary_fixture(baseline, plan_only=True)
+    assert len(modes) == 1 and modes[0]['partial'] is True
+    assert modes[0]['baseline_matrix'] == baseline['matrix']
+    assert not s.commands
